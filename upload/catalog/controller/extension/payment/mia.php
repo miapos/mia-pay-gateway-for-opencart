@@ -14,6 +14,11 @@ class ControllerExtensionPaymentMia extends Controller
     protected $p_declined = "DECLINED";
     protected $p_pending = "PENDING";
 
+    // Seconds a request waits for another one (a callback or the buyer's return) that is updating the same order.
+    const ORDER_LOCK_SECONDS = 10;
+    // Longest part of a received text that is written to the log.
+    const LOG_MAX_LENGTH = 2000;
+
     public function __construct($registry)
     {
         parent::__construct($registry);
@@ -69,14 +74,17 @@ class ControllerExtensionPaymentMia extends Controller
         $this->load->language('extension/payment/mia');
 
         try {
-            $salt = uniqid('mia_', true);
-
             $order_id = $this->session->data['order_id'];
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
 
             $order_info = $this->model_checkout_order->getOrder($order_id);
             if (!$order_info) {
                 throw new Exception($this->language->get('error_no_order'));
+            }
+
+            // A paid order gets no new payment: it would set the order back to pending
+            if ((string)$order_info['order_status_id'] === (string)$this->config->get('payment_mia_order_success_status_id')) {
+                throw new Exception($this->language->get('error_invalid_session'));
             }
 
             // Validate configuration
@@ -95,6 +103,9 @@ class ControllerExtensionPaymentMia extends Controller
             if (!$sdk) {
                 throw new Exception($this->language->get('error_sdk_initialization'));
             }
+
+            // Random per-payment token for the success and fail URLs: the buyer's return must carry it
+            $salt = bin2hex(random_bytes(16));
 
             // Build payment request data
             $payment_data = [
@@ -115,7 +126,11 @@ class ControllerExtensionPaymentMia extends Controller
                 'failUrl' => $this->url->link("extension/payment/mia/fail&orderId=$order_id&salt=$salt", '', true),
             ];
 
-            $this->logIfDebug("Payment request data: " . json_encode($payment_data, JSON_PRETTY_PRINT), 'info');
+            // Without the buyer's personal data and the return token
+            $this->logIfDebug("Payment request data: " . json_encode(
+                array_diff_key($payment_data, array_flip(['clientName', 'clientPhone', 'clientEmail', 'successUrl', 'failUrl'])),
+                JSON_PRETTY_PRINT
+            ), 'info');
 
             // Create payment via SDK
             $response = $sdk->createPayment($payment_data);
@@ -164,7 +179,7 @@ class ControllerExtensionPaymentMia extends Controller
 
         try {
             $rawPost = file_get_contents('php://input');
-            $this->logIfDebug("MIA POS callback received raw data: $rawPost");
+            $this->logIfDebug("MIA POS callback received raw data: " . $this->logText($rawPost));
 
             $callbackData = json_decode($rawPost, true);
             if (json_last_error() !== JSON_ERROR_NONE) {
@@ -174,34 +189,70 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
 
-            if (!isset(
+            if (!is_array($callbackData) || !isset(
                 $callbackData['result'],
                 $callbackData['signature'],
                 $callbackData['result']['orderId'],
                 $callbackData['result']['status'],
-                $callbackData['result']['paymentId'])
+                $callbackData['result']['paymentId']) || !is_array($callbackData['result'])
             ) {
-                $this->logIfDebug("Mia Pos invalid callback data structure: " . json_encode($callbackData, JSON_PRETTY_PRINT), 'error');
+                $this->logIfDebug("Mia Pos invalid callback data structure", 'error');
                 http_response_code(400);
                 echo 'Invalid callback data structure';
                 return;
             }
 
             $result = $callbackData['result'];
-            $orderId = (int)$result['orderId'];
-            $payId = $result['paymentId'];
 
-            $this->logIfDebug("MIA POS callback started for order ID: $orderId, payId: $payId");
+            if (!$sdk) {
+                $this->logIfDebug("MIA POS callback: SDK is not configured", 'error');
+                http_response_code(500);
+                echo 'Configuration error';
+                return;
+            }
 
-            $resultStr = $this->formSignStringByResult($result, $orderId);
-            if (!$sdk->verifySignature($resultStr, $callbackData['signature'])) {
-                $this->logIfDebug("Mia Pos Invalid signature for callback data: " . json_encode($callbackData, JSON_PRETTY_PRINT), 'error');
+            // MIA POS signs the callbacks of every merchant of the bank with one key, and order numbers are
+            // easy to guess: the payment must be of this shop's terminal. This is checked before the order is
+            // looked up, so the answer tells nothing about which orders exist.
+            $terminalId = (string)$this->config->get('payment_mia_terminal_id');
+            if (!isset($result['terminalId']) || !is_string($result['terminalId']) || $result['terminalId'] !== $terminalId) {
+                $this->logIfDebug("MIA POS callback refused: the payment is not from this shop's terminal", 'error');
+                http_response_code(400);
+                echo 'Payment does not belong to this shop';
+                return;
+            }
+
+            try {
+                $resultStr = $this->formSignStringByResult($result, (int)$result['orderId']);
+            } catch (InvalidArgumentException $e) {
+                $this->logIfDebug("MIA POS callback refused: " . $this->logText($e->getMessage()), 'error');
+                http_response_code(400);
+                echo 'Invalid callback data';
+                return;
+            }
+            if (!is_string($callbackData['signature']) || $callbackData['signature'] === '') {
+                http_response_code(400);
+                echo 'Invalid signature';
+                return;
+            }
+            try {
+                $isSignatureValid = $sdk->verifySignature($resultStr, $callbackData['signature']);
+            } catch (Exception $e) {
+                $this->logIfDebug("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+                http_response_code(503);
+                echo 'Signature check failed, retry later';
+                return;
+            }
+            if (!$isSignatureValid) {
+                $this->logIfDebug("Mia Pos Invalid signature for callback data", 'error');
                 http_response_code(400);
                 echo 'Invalid signature';
                 return;
             }
 
-            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId");
+            $orderId = (int)$result['orderId'];
+            $payId = (string)$result['paymentId'];
+            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId, payId: $payId");
 
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
             if (!$orderInfo) {
@@ -210,11 +261,34 @@ class ControllerExtensionPaymentMia extends Controller
                 echo 'Order not found';
                 return;
             }
+            if (!$this->isMiaOrder($orderInfo)) {
+                $this->logIfDebug("MIA POS callback refused: order ID $orderId is not paid with MIA POS", 'error');
+                http_response_code(400);
+                echo 'Payment does not belong to this order';
+                return;
+            }
 
+            $paymentDetails = $this->getPaymentDetails($orderId);
+            $currentPayId = (string)$paymentDetails['paymentId'];
+            if ($currentPayId === '') {
+                $this->logIfDebug("MIA POS callback refused: order ID $orderId has no MIA POS payment", 'error');
+                http_response_code(400);
+                echo 'Order has no MIA POS payment';
+                return;
+            }
+
+            // A callback for an earlier payment of this order (the buyer started paying again, so the order
+            // now holds a newer payment) is handled on its own: a paid earlier QR must still pay the order.
+            if (strtolower($payId) !== strtolower($currentPayId)) {
+                list($code, $body) = $this->handleEarlierPayment($orderId, $payId, $currentPayId, $result, $sdk);
+                http_response_code($code);
+                echo $body;
+                return;
+            }
 
             $currentOrderStatus = $orderInfo['order_status_id'];
-            $resultStatus = $result['status'];
-            if (!in_array($currentOrderStatus, [$this->config->get('payment_mia_order_pending_status_id'), $this->config->get('payment_mia_order_fail_status_id')])) {
+            $resultStatus = (string)$result['status'];
+            if (!$this->isAwaitingPayment($orderInfo)) {
                 $this->logIfDebug("MIA POS callback order $orderId is already in a final state [$currentOrderStatus]. Ignoring callback for status $resultStatus.");
                 echo 'OK';
                 return;
@@ -223,18 +297,26 @@ class ControllerExtensionPaymentMia extends Controller
             $type = 'callback';
             switch ($resultStatus) {
                 case $this->p_success:
-                    $this->processPaymentSuccess($orderId, $payId, $result, $type);
+                    list($code, $body) = $this->confirmAndCompletePayment($orderId, $currentPayId, $sdk, $type);
+                    if ($code !== 200) {
+                        http_response_code($code);
+                        echo $body;
+                        return;
+                    }
                     break;
 
                 case $this->p_pending:
                 case $this->p_created:
-                    $this->processPaymentPending($orderId, $payId, $result, $type);
-                    break;
-
                 case $this->p_declined:
                 case $this->p_failed:
                 case $this->p_expired:
-                    $this->processPaymentFailure($orderId, $payId, $result, $type);
+                    $target = $this->isFailedStatus($resultStatus) ? 'failed' : 'pending';
+                    if ($this->setOrderStatusByPayment($orderId, $target, $payId, $result, $type) === 'busy') {
+                        $this->logIfDebug("MIA POS callback: order ID $orderId is being updated by another request, MIA POS will retry", 'error');
+                        http_response_code(503);
+                        echo 'Order is busy, retry later';
+                        return;
+                    }
                     break;
 
                 default:
@@ -246,8 +328,8 @@ class ControllerExtensionPaymentMia extends Controller
 
             $this->logIfDebug("MIA POS callback successfully processed for order ID: $orderId, payId: $payId");
             echo 'OK';
-        } catch (Exception $e) {
-            $this->logIfDebug("Mia Pos callback processing error, message: " . $e->getMessage(), 'error');
+        } catch (Throwable $e) {
+            $this->logIfDebug("Mia Pos callback processing error, message: " . $this->logText($e->getMessage()), 'error');
             http_response_code(500);
             echo 'Internal server error';
         }
@@ -263,93 +345,114 @@ class ControllerExtensionPaymentMia extends Controller
         $this->processRouteUrl('Fail');
     }
 
-    public function processRouteUrl($type)
+    /**
+     * The buyer's return to the success or fail URL. The token in the URL is random and saved with each
+     * payment started for the order; it is checked before anything about the order is read, so a guessed
+     * order number tells nothing. Only an order paid with MIA POS that still waits for payment is changed,
+     * and only by what the MIA POS API answers for the payment of that token: paid when the API shows a
+     * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
+     * order's current payment only. An API error, an answer without a known status or an answer for another
+     * order, terminal or amount change nothing.
+     */
+    private function processRouteUrl($type)
     {
         $this->load->model('checkout/order');
         $this->load->language('extension/payment/mia');
 
-        $orderId = isset($this->request->get['orderId']) ? (int)$this->request->get['orderId'] : false;
-        $receivedSalt = isset($this->request->get['salt']) ? $this->request->get['salt'] : null;
+        $orderId = isset($this->request->get['orderId']) ? (int)$this->request->get['orderId'] : 0;
+        $receivedSalt = isset($this->request->get['salt']) && is_string($this->request->get['salt'])
+            ? $this->request->get['salt']
+            : '';
 
-        if (!$orderId || !$receivedSalt) {
-            $this->logIfDebug("{$type} URL: Invalid or missing orderId/salt.", 'error');
-            $this->session->data['error'] = $this->language->get('error_invalid_response');
-            $this->response->redirect($this->url->link('checkout/checkout', '', true));
+        $startedPayments = $orderId && $receivedSalt !== '' ? $this->getStartedPayments($orderId) : [];
+        $payId = null;
+        foreach ($startedPayments as $payment) {
+            if (hash_equals($payment['salt'], $receivedSalt)) {
+                $payId = $payment['paymentId'];
+            }
+        }
+        if ($payId === null) {
+            $this->logIfDebug("{$type} URL: missing or wrong token for order ID $orderId", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_invalid_session');
             return;
         }
-
-        $this->logIfDebug("{$type} URL - Order ID: $orderId, receivedSalt: $receivedSalt", 'info');
+        $current = end($startedPayments);
+        $isCurrentPayment = strtolower($payId) === strtolower($current['paymentId']);
 
         $orderInfo = $this->model_checkout_order->getOrder($orderId);
-        if (!$orderInfo) {
-            $this->logIfDebug("{$type} URL: Order not found.", 'error');
-            $this->session->data['error'] = $this->language->get('error_no_order');
-            $this->response->redirect($this->url->link('checkout/checkout', '', true));
+        if (!$orderInfo || !$this->isMiaOrder($orderInfo)) {
+            $this->logIfDebug("{$type} URL: order ID $orderId is not paid with MIA POS", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_no_order');
             return;
         }
 
-        $paymentDetails = $this->getPaymentDetails($orderId);
-        $payId = $paymentDetails['paymentId'];
-        $salt = $paymentDetails['salt'];
-        $this->logIfDebug("{$type} URL - Payment details by order id $orderId: payId $payId, salt $salt", 'info');
-
-        if (!$salt || $salt !== $receivedSalt) {
-            $this->logIfDebug("{$type} URL: Salt mismatch or payment details not found. Received salt: $receivedSalt, Stored salt: $salt", 'error');
-            $this->session->data['error'] = $this->language->get('error_invalid_session');
-            $this->response->redirect($this->url->link('checkout/checkout', '', true));
-            return;
-        }
-
-        if (!$payId) {
-            $this->logIfDebug("{$type} URL: Payment ID not found for Order ID: $orderId.", 'error');
-            $this->session->data['error'] = $this->language->get('error_payment_id_not_found');
-            $this->response->redirect($this->url->link('checkout/checkout', '', true));
-            return;
-        }
-        $this->logIfDebug("{$type} URL - Mia Payment ID: $payId by orderId: $orderId start check", 'info');
-
-        try {
-            // Validate payment status using SDK
-            $sdk = $this->miaSdk;
-            $paymentStatus = $sdk->getPaymentStatus($payId);
-            $this->logIfDebug("Payment status response: " . json_encode($paymentStatus, JSON_PRETTY_PRINT), 'info');
-
-            $status = isset($paymentStatus['status']) ? $paymentStatus['status'] : 'unknown';
-
-            // Process status
-            switch ($status) {
-                case $this->p_success: // Payment succeeded
-                    $this->processPaymentSuccess($orderId, $payId, $paymentStatus, $type);
-                    $this->response->redirect($this->url->link('checkout/success', '', true));
-                    break;
-
-                case $this->p_pending:
-                case $this->p_created: // Payment pending or not completed
-                    $this->processPaymentPending($orderId, $payId, $paymentStatus, $type);
-                    $this->response->redirect($this->url->link('checkout/checkout', '', true));
-                    break;
-
-                default: // Payment failed or other status
-                    $this->processPaymentFailure($orderId, $payId, $paymentStatus, $type);
-                    $this->session->data['error'] = $this->language->get('error_payment_failed');
-                    $this->response->redirect($this->url->link('checkout/failure', '', true));
-                    break;
+        if (!$this->isAwaitingPayment($orderInfo)) {
+            // Usually the callback has completed the order already: show the result, change nothing.
+            if ((string)$orderInfo['order_status_id'] === (string)$this->config->get('payment_mia_order_success_status_id')) {
+                $this->response->redirect($this->url->link('checkout/success', '', true));
+                return;
             }
-        } catch (Exception $e) {
-            $error_message = $e->getMessage();
-            $this->logIfDebug("{$type} URL - Error processing payment: $error_message", 'error');
-            $this->session->data['error'] = $this->language->get('error_payment_verification');
-
-            // Add an informative comment to the order history
-            $this->model_checkout_order->addOrderHistory(
-                $orderId,
-                $orderInfo['order_status_id'], // Keep the current status unchanged
-                sprintf($this->language->get('error_check_payment_state'), $error_message),
-                false
-            );
-
-            $this->response->redirect($this->url->link('checkout/checkout', '', true));
+            $this->logIfDebug("{$type} URL: order ID $orderId does not wait for payment (status {$orderInfo['order_status_id']}), not changed", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
         }
+
+        $this->logIfDebug("{$type} URL - Mia Payment ID: $payId by orderId: $orderId start check", 'info');
+        try {
+            if (!$this->miaSdk) {
+                throw new Exception('MIA POS SDK is not configured');
+            }
+            $paymentStatus = $this->miaSdk->getPaymentStatus($payId);
+        } catch (Exception $e) {
+            $this->logIfDebug("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($e->getMessage()), 'error');
+            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
+        }
+        $this->logIfDebug("Payment status response: " . $this->logText(json_encode($paymentStatus)), 'info');
+
+        $status = $this->paymentStatus($paymentStatus);
+        if ($status === $this->p_success) {
+            $outcome = $this->completeOrderByPayment($orderId, $payId, $paymentStatus, $type);
+            if ($outcome === 'paid' || $outcome === 'already_paid') {
+                $this->response->redirect($this->url->link('checkout/success', '', true));
+                return;
+            }
+            $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
+        }
+
+        if (!$this->isInProgressStatus($status) && !$this->isFailedStatus($status)) {
+            $this->logIfDebug("{$type} URL: unknown status of payment $payId for order ID $orderId, order not changed", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
+        }
+        if (!$this->paymentIsOfOrder($paymentStatus, $payId, $orderInfo)) {
+            $this->logIfDebug("{$type} URL: the API answer for payment $payId is not for order ID $orderId, order not changed", 'error');
+            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
+        }
+        if (!$isCurrentPayment) {
+            // An earlier payment of the order that did not succeed: the order waits for its newer payment.
+            $this->logIfDebug("{$type} URL: earlier payment $payId of order ID $orderId is $status; order not changed", 'info');
+            $this->response->redirect($this->url->link('checkout/checkout', '', true));
+            return;
+        }
+
+        if ($this->isFailedStatus($status)) {
+            $this->setOrderStatusByPayment($orderId, 'failed', $payId, $paymentStatus, $type);
+            $this->redirectWithError('checkout/failure', 'error_payment_failed');
+            return;
+        }
+        $this->setOrderStatusByPayment($orderId, 'pending', $payId, $paymentStatus, $type);
+        $this->response->redirect($this->url->link('checkout/checkout', '', true));
+    }
+
+    /** Sends the buyer to the page with an error message. */
+    private function redirectWithError($route, $messageKey)
+    {
+        $this->session->data['error'] = $this->language->get($messageKey);
+        $this->response->redirect($this->url->link($route, '', true));
     }
 
 
@@ -418,37 +521,363 @@ class ControllerExtensionPaymentMia extends Controller
         $this->logIfDebug("Order updated to pending status: $orderStatusId, Order ID: $orderId", 'info');
     }
 
-    private function getPaymentDetails($orderId)
+    /**
+     * A SUCCESS callback for the order's current payment. The status comes from the MIA POS API, asked
+     * under this shop's credentials (it finds only this merchant's payments), not from the callback.
+     *
+     * @return array [HTTP code, body]: 200 when the order was completed or no longer waits for payment, and
+     *               when the API shows the payment as failed or not matching the order (order unchanged);
+     *               503 when the API cannot be reached or does not show the payment as finished yet, or the
+     *               order is busy (MIA POS retries); 500 when the order could not be updated.
+     */
+    private function confirmAndCompletePayment($orderId, $payId, $sdk, $source)
     {
-        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment LIKE '%mia_payment_id%' ORDER BY order_id DESC");
-        if ($query->num_rows > 0) {
-            $comment = $query->row['comment'];
-
-            preg_match('/mia_payment_id: (\S+)/', $comment, $matches);
-            preg_match('/mia_payment_id: (\S+), redirect_salt: (\S+)/', $comment, $matches);
-            return [
-                'paymentId' => isset($matches[1]) ? $matches[1] : null,
-                'salt' => isset($matches[2]) ? $matches[2] : null
-            ];
+        try {
+            $payment = $sdk->getPaymentStatus($payId);
+        } catch (Exception $e) {
+            $this->logIfDebug("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+            return [503, 'Payment status check failed, retry later'];
         }
-        return ['paymentId' => null, 'salt' => null];
+
+        $status = $this->paymentStatus($payment);
+        if ($status !== $this->p_success && !$this->isFailedStatus($status)) {
+            $this->logIfDebug("MIA POS callback: payment $payId for order ID $orderId is not finished in MIA POS yet (status '$status'), MIA POS will retry", 'error');
+            return [503, 'Payment not confirmed yet, retry later'];
+        }
+        if ($status !== $this->p_success) {
+            $this->logIfDebug("MIA POS callback: MIA POS shows payment $payId of order ID $orderId as $status, order not changed", 'error');
+            return [200, 'OK'];
+        }
+
+        return $this->completionResponse($this->completeOrderByPayment($orderId, $payId, $payment, $source), $orderId, $payId, $payment);
     }
 
+    /**
+     * Callback for a payment of the order other than the current one. The signature is verified and the
+     * terminal is this shop's. A payment this shop did not start for the order is 400 and changes nothing.
+     * Otherwise:
+     *  - not SUCCESS (expired, declined...): 200, nothing changes;
+     *  - SUCCESS: confirmed with the MIA POS API like the current payment. Confirmed and the order still
+     *    waits for payment: the earlier payment pays the order (the buyer paid the earlier QR). Confirmed
+     *    and the order is paid or closed: an order history note for the merchant to check, 200.
+     *    Shown as failed or not matching the order: 200, order unchanged. API not answering or not showing
+     *    the payment as finished yet: 503.
+     *
+     * @return array [HTTP code, body]
+     */
+    private function handleEarlierPayment($orderId, $payId, $currentPayId, $result, $sdk)
+    {
+        $status = (string)$result['status'];
+        $this->logIfDebug("MIA POS callback for earlier payment $payId (status $status) of order ID $orderId; current payment is $currentPayId");
+
+        $startedPayIds = $this->getStartedPaymentIds($orderId);
+        $index = array_search(strtolower($payId), array_map('strtolower', $startedPayIds), true);
+        if ($index === false) {
+            $this->logIfDebug("MIA POS callback refused: payment $payId was not started for order ID $orderId", 'error');
+            return [400, 'Payment does not belong to this order'];
+        }
+        // From here on the id saved in the order history is used, not the one from the callback.
+        $payId = $startedPayIds[$index];
+
+        if ($status !== $this->p_success) {
+            $this->logIfDebug("MIA POS callback for earlier payment $payId (status $status) of order ID $orderId ignored");
+            return [200, 'OK'];
+        }
+
+        try {
+            $payment = $sdk->getPaymentStatus($payId);
+        } catch (Exception $e) {
+            $this->logIfDebug("MIA POS callback: status of earlier payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+            return [503, 'Payment status check failed, retry later'];
+        }
+
+        $apiStatus = $this->paymentStatus($payment);
+        if ($apiStatus !== $this->p_success && !$this->isFailedStatus($apiStatus)) {
+            $this->logIfDebug("MIA POS callback: earlier payment $payId for order ID $orderId is not finished in MIA POS yet (status '$apiStatus'), MIA POS will retry", 'error');
+            return [503, 'Payment not confirmed yet, retry later'];
+        }
+        if ($apiStatus !== $this->p_success) {
+            $this->logIfDebug("MIA POS callback: MIA POS shows earlier payment $payId of order ID $orderId as $apiStatus, order not changed", 'error');
+            return [200, 'OK'];
+        }
+
+        $outcome = $this->completeOrderByPayment($orderId, $payId, $payment, 'callback, earlier payment');
+        if ($outcome === 'already_paid' || $outcome === 'not_awaiting') {
+            $orderInfo = $this->model_checkout_order->getOrder($orderId);
+            if ($orderInfo) {
+                $this->addOrderNote($orderInfo, $outcome === 'already_paid'
+                    ? sprintf('MIA POS: earlier payment %s was ALSO paid (current payment %s). Possible double payment: check and refund one of them.', $payId, $currentPayId)
+                    : sprintf('MIA POS: earlier payment %s was paid, but the order status is %s; status not changed. Check the payment manually.', $payId, $orderInfo['order_status_id']));
+            }
+            return [200, 'OK'];
+        }
+        return $this->completionResponse($outcome, $orderId, $payId, $payment);
+    }
+
+    /**
+     * The callback answer for an outcome of completeOrderByPayment().
+     *
+     * @return array [HTTP code, body]
+     */
+    private function completionResponse($outcome, $orderId, $payId, $payment)
+    {
+        switch ($outcome) {
+            case 'paid':
+            case 'already_paid':
+            case 'not_awaiting':
+                return [200, 'OK'];
+            case 'mismatch':
+                $this->logIfDebug("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText(json_encode($payment)), 'error');
+                return [200, 'OK'];
+            case 'busy':
+                $this->logIfDebug("MIA POS callback: order ID $orderId is being updated by another request, MIA POS will retry", 'error');
+                return [503, 'Order is busy, retry later'];
+            default:
+                return [500, 'Order could not be updated'];
+        }
+    }
+
+    /**
+     * Marks the order paid by a payment as the MIA POS API returned it. The order is read again under a lock
+     * on the order, so two requests (two callbacks, or a callback and the buyer's return) cannot complete it
+     * twice.
+     *
+     * @return string 'paid' when this request completed the order; 'mismatch' when the API answer is not a
+     *                successful payment of this shop's terminal for this order, its total and MDL;
+     *                'already_paid' or 'not_awaiting' when the order does not wait for payment; 'busy' when
+     *                the lock was not obtained; 'update_failed'. Only 'paid' changes the order.
+     */
+    private function completeOrderByPayment($orderId, $payId, $payment, $source)
+    {
+        if (!$this->lockOrder($orderId)) {
+            return 'busy';
+        }
+        try {
+            $orderInfo = $this->model_checkout_order->getOrder($orderId);
+            if (!$orderInfo) {
+                return 'not_awaiting';
+            }
+            if (!$this->paymentMatchesOrder($payment, $payId, $orderInfo)) {
+                return 'mismatch';
+            }
+            if ((string)$orderInfo['order_status_id'] === (string)$this->config->get('payment_mia_order_success_status_id')) {
+                return 'already_paid';
+            }
+            if (!$this->isAwaitingPayment($orderInfo)) {
+                return 'not_awaiting';
+            }
+            return $this->completeOrder($orderId, $payId, $payment, $source) ? 'paid' : 'update_failed';
+        } finally {
+            $this->unlockOrder($orderId);
+        }
+    }
+
+    /**
+     * Sets the order to the failed or the pending status under the order lock, only while it waits for
+     * payment.
+     *
+     * @param string $target 'failed' or 'pending'.
+     * @return string 'done', 'not_awaiting' or 'busy' (the lock was not obtained).
+     */
+    private function setOrderStatusByPayment($orderId, $target, $payId, $payment, $source)
+    {
+        if (!$this->lockOrder($orderId)) {
+            return 'busy';
+        }
+        try {
+            $orderInfo = $this->model_checkout_order->getOrder($orderId);
+            if (!$orderInfo || !$this->isAwaitingPayment($orderInfo)) {
+                return 'not_awaiting';
+            }
+            if ($target === 'failed') {
+                $this->processPaymentFailure($orderId, $payId, $payment, $source);
+            } else {
+                $this->processPaymentPending($orderId, $payId, $payment, $source);
+            }
+            return 'done';
+        } finally {
+            $this->unlockOrder($orderId);
+        }
+    }
+
+    /**
+     * Marks the order paid and checks that it took the success status.
+     *
+     * @return bool
+     */
+    private function completeOrder($orderId, $payId, $payment, $source)
+    {
+        $this->processPaymentSuccess($orderId, $payId, $payment, $source);
+
+        $orderInfo = $this->model_checkout_order->getOrder($orderId);
+        $successStatusId = (string)$this->config->get('payment_mia_order_success_status_id');
+        if (!$orderInfo || (string)$orderInfo['order_status_id'] !== $successStatusId) {
+            $this->logIfDebug("MIA POS: order ID $orderId could not be completed by payment $payId", 'error');
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * The MIA POS API answer shows a successful payment of this shop's terminal for the order, to the cent
+     * of its total, in MDL (the only currency the payment is created in).
+     */
+    private function paymentMatchesOrder($payment, $payId, $orderInfo)
+    {
+        return $this->paymentIsOfOrder($payment, $payId, $orderInfo)
+            && isset($payment['amount'], $payment['currency'])
+            && $payment['status'] === $this->p_success
+            && is_numeric($payment['amount'])
+            && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$orderInfo['total'], 2, '.', '')
+            && strtoupper((string)$payment['currency']) === 'MDL';
+    }
+
+    /** The MIA POS API answer shows the payment as a payment of this shop's terminal for the order. */
+    private function paymentIsOfOrder($payment, $payId, $orderInfo)
+    {
+        return is_array($payment)
+            && isset($payment['paymentId'], $payment['status'], $payment['terminalId'], $payment['orderId'])
+            && strtolower((string)$payment['paymentId']) === strtolower((string)$payId)
+            && (string)$payment['terminalId'] === (string)$this->config->get('payment_mia_terminal_id')
+            && (string)$payment['orderId'] === (string)$orderInfo['order_id'];
+    }
+
+    /** The status in a MIA POS API answer, or '' when there is none. */
+    private function paymentStatus($payment)
+    {
+        return is_array($payment) && isset($payment['status']) && is_string($payment['status']) ? $payment['status'] : '';
+    }
+
+    /** The payment is not finished yet: the buyer may still pay. */
+    private function isInProgressStatus($status)
+    {
+        return in_array($status, [$this->p_created, $this->p_pending], true);
+    }
+
+    /** The payment ended without success. */
+    private function isFailedStatus($status)
+    {
+        return in_array($status, [$this->p_declined, $this->p_failed, $this->p_expired], true);
+    }
+
+    /** The order was placed with this payment method. */
+    private function isMiaOrder($orderInfo)
+    {
+        return isset($orderInfo['payment_code']) && $orderInfo['payment_code'] === 'mia';
+    }
+
+    /** The order still waits for a MIA POS payment: its status is the pending or the failed one. */
+    private function isAwaitingPayment($orderInfo)
+    {
+        return in_array((string)$orderInfo['order_status_id'], [
+            (string)$this->config->get('payment_mia_order_pending_status_id'),
+            (string)$this->config->get('payment_mia_order_fail_status_id')
+        ], true);
+    }
+
+    /** Adds a note to the order history without changing the status or notifying the customer. */
+    private function addOrderNote($orderInfo, $note)
+    {
+        $this->model_checkout_order->addOrderHistory($orderInfo['order_id'], $orderInfo['order_status_id'], $note, false);
+        $this->logIfDebug("Order {$orderInfo['order_id']}: $note", 'error');
+    }
+
+    /**
+     * Every MIA POS payment this shop started for the order, oldest first, as written to the order history
+     * by pay(). Only a whole comment in that exact form counts, so text quoted inside another comment (an
+     * error message, for one) is never taken for a payment.
+     *
+     * @return array[] [['paymentId' => string, 'salt' => string], ...]
+     */
+    private function getStartedPayments($orderId)
+    {
+        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment LIKE 'mia_payment_id: %' ORDER BY order_history_id ASC");
+        $payments = [];
+        foreach ($query->rows as $row) {
+            if (preg_match('/^mia_payment_id: (\S+), redirect_salt: (\S+)$/', $row['comment'], $matches)) {
+                $payments[] = ['paymentId' => $matches[1], 'salt' => $matches[2]];
+            }
+        }
+        return $payments;
+    }
+
+    /** @return string[] Ids of the payments started for the order, oldest first. */
+    private function getStartedPaymentIds($orderId)
+    {
+        return array_values(array_unique(array_column($this->getStartedPayments($orderId), 'paymentId')));
+    }
+
+    /** The latest payment started for the order is the current one. */
+    private function getPaymentDetails($orderId)
+    {
+        $payments = $this->getStartedPayments($orderId);
+        return $payments ? end($payments) : ['paymentId' => null, 'salt' => null];
+    }
+
+    /** Takes the database lock of the order, waiting for another request that holds it. */
+    private function lockOrder($orderId)
+    {
+        $query = $this->db->query("SELECT GET_LOCK('mia_pos_order_" . (int)$orderId . "', " . (int)self::ORDER_LOCK_SECONDS . ") AS locked");
+        return isset($query->row['locked']) && (int)$query->row['locked'] === 1;
+    }
+
+    private function unlockOrder($orderId)
+    {
+        $this->db->query("SELECT RELEASE_LOCK('mia_pos_order_" . (int)$orderId . "') AS released");
+    }
+
+    /** A received text as it may go to the log: control characters replaced, cut to a bounded length. */
+    private function logText($text)
+    {
+        $text = preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string)$text);
+        return strlen($text) > self::LOG_MAX_LENGTH ? substr($text, 0, self::LOG_MAX_LENGTH) . '...' : $text;
+    }
+
+    /**
+     * Builds the string MIA POS signs: the values of the result fields sorted by name, joined with ';'.
+     * Field names and the separator are not signed, so only the fields MIA POS signs are accepted and no
+     * value may contain ';'; otherwise a re-split body could carry the signature of another result.
+     *
+     * @throws InvalidArgumentException For a field MIA POS does not sign or a value that cannot be signed.
+     */
     private function formSignStringByResult($result_data, $order_id)
     {
+        $signedFields = [
+            'amount', 'currency', 'orderId', 'paymentDate', 'paymentId',
+            'paymentType', 'status', 'swiftMessageId', 'swiftPayerBank', 'terminalId'
+        ];
+
+        $invalidFields = [];
+        foreach ($result_data as $key => $value) {
+            $signable = $value === null
+                || ((is_string($value) || is_int($value) || is_float($value))
+                    && ($key !== 'amount' || is_numeric($value))
+                    && strpos((string)$value, ';') === false);
+            if (!in_array((string)$key, $signedFields, true) || !$signable) {
+                $invalidFields[] = (string)$key;
+            }
+        }
+        if (!empty($invalidFields)) {
+            throw new InvalidArgumentException('Result fields not signed by MIA POS or not signable: ' . implode(', ', $invalidFields));
+        }
+
+        // A null field is left out, as MIA POS does when it signs.
+        $result_data = array_filter($result_data, function ($value) {
+            return $value !== null;
+        });
         ksort($result_data);
 
         $result_str = implode(
             ';',
             array_map(function ($key, $value) {
                 if ($key === 'amount') {
-                    return number_format($value, 2, '.', '');
+                    return number_format((float)$value, 2, '.', '');
                 }
                 return (string)$value;
             }, array_keys($result_data), $result_data)
         );
 
-        $this->logIfDebug("Mia Pos sign str for order_id: $order_id, signature: $result_str", 'info');
+        $this->logIfDebug("Mia Pos sign str for order_id: $order_id, signature: " . $this->logText($result_str), 'info');
         return $result_str;
     }
 
