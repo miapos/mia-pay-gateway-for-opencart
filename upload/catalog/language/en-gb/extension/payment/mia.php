@@ -18,6 +18,9 @@ $_['error_payment_failed'] = 'Payment failed. Please try again or use another pa
 $_['error_payment_verification'] = 'Payment verification failed. Please contact support if the issue persists.';
 $_['error_check_payment_state'] = 'Payment state verification error: %s';
 $_['text_payment_pending'] = 'Payment is pending. Payment ID: %s. Status: %s.';
+$_['text_payment_processing'] = 'Your payment is being processed. The order status will be updated shortly.';
+$_['text_history_paid'] = 'Payment received via MIA POS.';
+$_['text_history_not_paid'] = 'The MIA POS payment was not completed.';
 
 $_['button_confirm'] = 'Pay by MIA POS';
 

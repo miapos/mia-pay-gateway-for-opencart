@@ -88,8 +88,9 @@ class ControllerExtensionPaymentMia extends Controller
                 throw new Exception($this->language->get('error_no_order'));
             }
 
-            // A paid order gets no new payment: it would set the order back to pending
-            if ((string)$order_info['order_status_id'] === (string)$this->config->get('payment_mia_order_success_status_id')) {
+            // A new payment only for an order that is new or still waits for payment. A paid, shipped or
+            // cancelled order would be set back to pending.
+            if (!$this->isPayable($order_info)) {
                 throw new Exception($this->language->get('error_invalid_session'));
             }
 
@@ -433,6 +434,12 @@ class ControllerExtensionPaymentMia extends Controller
                 $this->response->redirect($this->url->link('checkout/success', '', true));
                 return;
             }
+            if ($outcome === 'busy') {
+                // The callback is updating the order right now: not an error for the buyer.
+                $this->logIfDebug("{$type} URL: order ID $orderId is being updated by another request", 'info');
+                $this->redirectWithError('checkout/checkout', 'text_payment_processing');
+                return;
+            }
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
             $this->redirectWithError('checkout/checkout', 'error_payment_verification');
             return;
@@ -464,7 +471,7 @@ class ControllerExtensionPaymentMia extends Controller
         $this->response->redirect($this->url->link('checkout/checkout', '', true));
     }
 
-    /** Sends the buyer to the page with an error message. */
+    /** Sends the buyer to the page with a message in the error box of the page. */
     private function redirectWithError($route, $messageKey)
     {
         $this->session->data['error'] = $this->language->get($messageKey);
@@ -479,17 +486,19 @@ class ControllerExtensionPaymentMia extends Controller
         $this->logIfDebug("Payment succeeded for Order ID: $orderId, Payment ID: $payId, status: $state, source: $source", 'info');
 
         $orderStatusId = $this->config->get('payment_mia_order_success_status_id');
-        $orderNote = sprintf(
-            "Source %s, Success mia_payment_info: %s",
-            $source,
-            json_encode($payment, JSON_PRETTY_PRINT)
-        );
 
+        // The customer is notified with a plain text; the payment details stay in a note for the staff.
         $this->model_checkout_order->addOrderHistory(
             $orderId,
             $orderStatusId,
-            $orderNote,
+            $this->language->get('text_history_paid'),
             true
+        );
+        $this->model_checkout_order->addOrderHistory(
+            $orderId,
+            $orderStatusId,
+            $this->paymentNote('Success', $payment, $source),
+            false
         );
 
         $this->logIfDebug("Order updated to success status: $orderStatusId, Order ID: $orderId", 'info');
@@ -502,17 +511,19 @@ class ControllerExtensionPaymentMia extends Controller
         $this->logIfDebug("Payment failed for Order ID: $orderId, Payment ID: $payId, status: $state, source: $source", 'error');
 
         $orderStatusId = $this->config->get('payment_mia_order_fail_status_id');
-        $orderNote = sprintf(
-            "Source %s, Fail mia_payment_info: %s",
-            $source,
-            json_encode($payment, JSON_PRETTY_PRINT)
-        );
 
+        // The customer is notified with a plain text; the payment details stay in a note for the staff.
         $this->model_checkout_order->addOrderHistory(
             $orderId,
             $orderStatusId,
-            $orderNote,
+            $this->language->get('text_history_not_paid'),
             true
+        );
+        $this->model_checkout_order->addOrderHistory(
+            $orderId,
+            $orderStatusId,
+            $this->paymentNote('Fail', $payment, $source),
+            false
         );
 
         $this->logIfDebug("Order updated to fail status: $orderStatusId, Order ID: $orderId", 'info');
@@ -806,6 +817,15 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
+     * A new MIA POS payment may be started for the order: it is new (no status yet) or still waits for
+     * payment. Any other status (paid, shipped, cancelled and so on) is refused.
+     */
+    private function isPayable($orderInfo)
+    {
+        return (int)$orderInfo['order_status_id'] === 0 || $this->isAwaitingPayment($orderInfo);
+    }
+
+    /**
      * A successful payment that MIA POS confirmed but that was not applied to the order: a note in the order
      * history that the customer does not see (added once) and a warning in the log, written even with debug
      * off. The order status is not changed. The note is added under the order lock with the order read again,
@@ -839,6 +859,19 @@ class ControllerExtensionPaymentMia extends Controller
     private function unappliedResponse($recorded)
     {
         return $recorded ? [200, 'OK'] : [503, 'Order is busy, retry later'];
+    }
+
+    /** Payment details for a history note the customer does not see; no raw API answer. */
+    private function paymentNote($outcome, $payment, $source)
+    {
+        $fields = ['paymentId', 'status', 'amount', 'currency', 'terminalId', 'paymentType', 'paymentDate', 'swiftMessageId', 'swiftPayerBank'];
+        $parts = [];
+        foreach ($fields as $field) {
+            if (isset($payment[$field]) && is_scalar($payment[$field])) {
+                $parts[] = $field . ' ' . $this->noteValue($payment[$field]);
+            }
+        }
+        return sprintf('MIA POS %s, source %s: %s', $outcome, $source, implode(', ', $parts));
     }
 
     /** A value from MIA POS as it may go into an order note: letters, digits and a few signs, at most 64. */

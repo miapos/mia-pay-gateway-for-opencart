@@ -18,5 +18,8 @@ $_['error_payment_failed'] = 'Plata a eșuat. Încercați din nou sau folosiți 
 $_['error_payment_verification'] = 'Verificarea plății a eșuat. Contactați suportul dacă problema persistă.';
 $_['error_check_payment_state'] = 'Eroare de verificare a stării plății: %s';
 $_['text_payment_pending'] = 'Plata este în curs. ID-ul plății: %s. Status: %s.';
+$_['text_payment_processing'] = 'Plata dvs. este în curs de procesare. Statusul comenzii va fi actualizat în curând.';
+$_['text_history_paid'] = 'Plata a fost primită prin MIA POS.';
+$_['text_history_not_paid'] = 'Plata prin MIA POS nu a fost finalizată.';
 $_['button_confirm'] = 'Achita prin MIA POS';
 ?>

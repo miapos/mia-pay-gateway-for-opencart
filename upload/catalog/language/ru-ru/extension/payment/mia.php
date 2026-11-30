@@ -18,6 +18,9 @@ $_['error_payment_failed'] = 'Оплата не удалась. Попробуй
 $_['error_payment_verification'] = 'Ошибка проверки платежа. Обратитесь в службу поддержки, если проблема не исчезнет.';
 $_['error_check_payment_state'] = 'Ошибка проверки статуса платежа: %s';
 $_['text_payment_pending'] = 'Платеж в ожидании. Идентификатор платежа: %s. Статус: %s.';
+$_['text_payment_processing'] = 'Ваш платёж обрабатывается. Статус заказа скоро обновится.';
+$_['text_history_paid'] = 'Оплата получена через MIA POS.';
+$_['text_history_not_paid'] = 'Оплата через MIA POS не завершена.';
 $_['button_confirm'] = 'Оплата MIA POS';
 
 ?>
