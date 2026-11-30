@@ -2,6 +2,8 @@
 
 Accept payments in your OpenCart store through the MIA POS payment system.
 
+Version 1.0.1
+
 ## Description
 
 This plugin integrates MIA POS as a payment method in your OpenCart store. MIA POS is a payment system provided by Finergy Tech that allows you to accept payments via QR codes and direct payment requests.
@@ -57,6 +59,16 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 2. Perform test purchases to verify the payment process.
 3. Check that order statuses are updated correctly.
 4. Verify the processing of callback notifications.
+
+## Changelog
+
+### 1.0.1
+
+- An order is marked paid only after the MIA POS API confirms the payment: this shop's terminal, the order, its total and MDL. Callbacks with a field MIA POS does not sign, a value with `;` or a missing required field are refused.
+- The buyer's return to the success or fail page carries a random token and changes the order only by the API answer.
+- A confirmed payment that cannot be applied (the order is closed, or the amount differs) gets a note for the staff in the order history; the order status is not changed.
+- Order history entries sent to the customer no longer contain MIA POS payment data; the details stay in notes for the staff.
+- API requests time out after 10 seconds, and the MIA POS public key is cached.
 
 ## Support
 

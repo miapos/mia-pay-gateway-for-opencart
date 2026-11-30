@@ -2,6 +2,8 @@
 
 Acceptați plăți în magazinul dvs. OpenCart prin sistemul de plăți MIA POS.
 
+Versiunea 1.0.1
+
 ## Descriere
 
 Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCart. MIA POS este un sistem de plată oferit de Finergy Tech care vă permite să acceptați plăți prin coduri QR și solicitări de plată directe.
@@ -58,6 +60,16 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 2. Efectuați achiziții de test pentru a verifica procesul de plată.
 3. Verificați dacă statusurile comenzilor sunt actualizate corect.
 4. Verificați procesarea notificărilor de tip callback.
+
+## Istoricul versiunilor
+
+### 1.0.1
+
+- Comanda este marcată ca achitată doar după ce API-ul MIA POS confirmă plata: terminalul acestui magazin, comanda, suma ei și MDL. Callback-urile cu un câmp pe care MIA POS nu îl semnează, cu o valoare care conține `;` sau fără un câmp obligatoriu sunt refuzate.
+- Revenirea cumpărătorului pe pagina de succes sau de eșec poartă un token aleatoriu și modifică comanda doar după răspunsul API-ului.
+- O plată confirmată care nu poate fi aplicată (comanda este închisă sau suma diferă) primește o notă pentru personal în istoricul comenzii; statusul comenzii nu se schimbă.
+- Înregistrările din istoricul comenzii trimise clientului nu mai conțin datele plății MIA POS; detaliile rămân în note pentru personal.
+- Cererile către API expiră după 10 secunde, iar cheia publică MIA POS este păstrată în cache.
 
 ## Suport
 
