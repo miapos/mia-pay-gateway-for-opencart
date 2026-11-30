@@ -18,6 +18,12 @@ class ControllerExtensionPaymentMia extends Controller
     const ORDER_LOCK_SECONDS = 10;
     // Longest part of a received text that is written to the log.
     const LOG_MAX_LENGTH = 2000;
+    // Seconds a cached MIA POS public key is used before it is fetched again (the shop's cache may drop it
+    // sooner). The key is not secret.
+    const PUBLIC_KEY_TTL = 86400;
+    // A cached key younger than this is not fetched again when a signature does not match it, so forged
+    // callbacks cannot make the shop call the API on every request.
+    const PUBLIC_KEY_MIN_AGE = 300;
 
     public function __construct($registry)
     {
@@ -178,8 +184,9 @@ class ControllerExtensionPaymentMia extends Controller
         $this->load->language('extension/payment/mia');
 
         try {
-            $rawPost = file_get_contents('php://input');
-            $this->logIfDebug("MIA POS callback received raw data: " . $this->logText($rawPost));
+            $rawPost = (string)file_get_contents('php://input');
+            // Nothing of the body is logged before the signature is verified: only its length and a short hash.
+            $this->logIfDebug("MIA POS callback received: " . strlen($rawPost) . " bytes, sha256 " . substr(hash('sha256', $rawPost), 0, 12));
 
             $callbackData = json_decode($rawPost, true);
             if (json_last_error() !== JSON_ERROR_NONE) {
@@ -223,9 +230,10 @@ class ControllerExtensionPaymentMia extends Controller
             }
 
             try {
-                $resultStr = $this->formSignStringByResult($result, (int)$result['orderId']);
+                $resultStr = $this->formSignStringByResult($result);
             } catch (InvalidArgumentException $e) {
-                $this->logIfDebug("MIA POS callback refused: " . $this->logText($e->getMessage()), 'error');
+                // The message names fields of the request: not logged before the signature is verified.
+                $this->logIfDebug("MIA POS callback refused: result fields missing, not signed by MIA POS or not signable", 'error');
                 http_response_code(400);
                 echo 'Invalid callback data';
                 return;
@@ -236,7 +244,7 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
             try {
-                $isSignatureValid = $sdk->verifySignature($resultStr, $callbackData['signature']);
+                $isSignatureValid = $this->verifySignature($sdk, $resultStr, $callbackData['signature']);
             } catch (Exception $e) {
                 $this->logIfDebug("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
                 http_response_code(503);
@@ -252,7 +260,7 @@ class ControllerExtensionPaymentMia extends Controller
 
             $orderId = (int)$result['orderId'];
             $payId = (string)$result['paymentId'];
-            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId, payId: $payId");
+            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId, payId: $payId. Data: " . $this->logText($rawPost));
 
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
             if (!$orderInfo) {
@@ -289,6 +297,14 @@ class ControllerExtensionPaymentMia extends Controller
             $currentOrderStatus = $orderInfo['order_status_id'];
             $resultStatus = (string)$result['status'];
             if (!$this->isAwaitingPayment($orderInfo)) {
+                // A successful payment for an order that is closed (cancelled, for example) and not paid: once
+                // the API confirms it, the staff get a note to check it; the order status is not changed.
+                if ($resultStatus === $this->p_success && !$this->isPaidStatus($orderInfo)) {
+                    list($code, $body) = $this->confirmAndCompletePayment($orderId, $currentPayId, $sdk, 'callback');
+                    http_response_code($code);
+                    echo $body;
+                    return;
+                }
                 $this->logIfDebug("MIA POS callback order $orderId is already in a final state [$currentOrderStatus]. Ignoring callback for status $resultStatus.");
                 echo 'OK';
                 return;
@@ -559,7 +575,8 @@ class ControllerExtensionPaymentMia extends Controller
      *  - not SUCCESS (expired, declined...): 200, nothing changes;
      *  - SUCCESS: confirmed with the MIA POS API like the current payment. Confirmed and the order still
      *    waits for payment: the earlier payment pays the order (the buyer paid the earlier QR). Confirmed
-     *    and the order is paid or closed: an order history note for the merchant to check, 200.
+     *    and the order is paid or closed: an order history note for the merchant to check, 200 (503 while
+     *    another request holds the order).
      *    Shown as failed or not matching the order: 200, order unchanged. API not answering or not showing
      *    the payment as finished yet: 503.
      *
@@ -602,14 +619,12 @@ class ControllerExtensionPaymentMia extends Controller
         }
 
         $outcome = $this->completeOrderByPayment($orderId, $payId, $payment, 'callback, earlier payment');
-        if ($outcome === 'already_paid' || $outcome === 'not_awaiting') {
-            $orderInfo = $this->model_checkout_order->getOrder($orderId);
-            if ($orderInfo) {
-                $this->addOrderNote($orderInfo, $outcome === 'already_paid'
-                    ? sprintf('MIA POS: earlier payment %s was ALSO paid (current payment %s). Possible double payment: check and refund one of them.', $payId, $currentPayId)
-                    : sprintf('MIA POS: earlier payment %s was paid, but the order status is %s; status not changed. Check the payment manually.', $payId, $orderInfo['order_status_id']));
-            }
-            return [200, 'OK'];
+        if ($outcome === 'already_paid') {
+            return $this->unappliedResponse($this->recordUnappliedPayment(
+                $orderId,
+                $payId,
+                'order already paid by payment ' . $this->noteValue($currentPayId) . ', possible double payment'
+            ));
         }
         return $this->completionResponse($outcome, $orderId, $payId, $payment);
     }
@@ -624,10 +639,14 @@ class ControllerExtensionPaymentMia extends Controller
         switch ($outcome) {
             case 'paid':
             case 'already_paid':
-            case 'not_awaiting':
                 return [200, 'OK'];
+            case 'not_awaiting':
+                return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'order does not wait for payment'));
             case 'mismatch':
                 $this->logIfDebug("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText(json_encode($payment)), 'error');
+                if ($this->paymentStatus($payment) === $this->p_success) {
+                    return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'terminal, order, amount or currency differ'));
+                }
                 return [200, 'OK'];
             case 'busy':
                 $this->logIfDebug("MIA POS callback: order ID $orderId is being updated by another request, MIA POS will retry", 'error');
@@ -775,11 +794,93 @@ class ControllerExtensionPaymentMia extends Controller
         ], true);
     }
 
-    /** Adds a note to the order history without changing the status or notifying the customer. */
-    private function addOrderNote($orderInfo, $note)
+    /** The order is paid: the success status of this module or a processing or complete status of the shop. */
+    private function isPaidStatus($orderInfo)
     {
-        $this->model_checkout_order->addOrderHistory($orderInfo['order_id'], $orderInfo['order_status_id'], $note, false);
-        $this->logIfDebug("Order {$orderInfo['order_id']}: $note", 'error');
+        $paidStatuses = array_merge(
+            [$this->config->get('payment_mia_order_success_status_id')],
+            (array)$this->config->get('config_processing_status'),
+            (array)$this->config->get('config_complete_status')
+        );
+        return in_array((string)$orderInfo['order_status_id'], array_map('strval', $paidStatuses), true);
+    }
+
+    /**
+     * A successful payment that MIA POS confirmed but that was not applied to the order: a note in the order
+     * history that the customer does not see (added once) and a warning in the log, written even with debug
+     * off. The order status is not changed. The note is added under the order lock with the order read again,
+     * so it never writes back a status another request has just changed, and parallel callbacks add it once.
+     *
+     * @return bool False when the order lock was not obtained: the note is not added yet, MIA POS should retry.
+     */
+    private function recordUnappliedPayment($orderId, $payId, $reason)
+    {
+        $note = sprintf('MIA POS: payment %s received but not applied (%s) - check manually', $this->noteValue($payId), $reason);
+        if (!$this->lockOrder($orderId)) {
+            $this->log->write("mia warning: order $orderId: $note (order busy, note not added yet, MIA POS will retry)");
+            return false;
+        }
+        try {
+            $orderInfo = $this->model_checkout_order->getOrder($orderId);
+            if ($orderInfo) {
+                $query = $this->db->query("SELECT COUNT(*) AS total FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment = '" . $this->db->escape($note) . "'");
+                if (empty($query->row['total'])) {
+                    $this->model_checkout_order->addOrderHistory($orderId, $orderInfo['order_status_id'], $note, false);
+                }
+            }
+        } finally {
+            $this->unlockOrder($orderId);
+        }
+        $this->log->write("mia warning: order $orderId: $note");
+        return true;
+    }
+
+    /** The callback answer after recordUnappliedPayment(): 200, or 503 when the note could not be added yet. */
+    private function unappliedResponse($recorded)
+    {
+        return $recorded ? [200, 'OK'] : [503, 'Order is busy, retry later'];
+    }
+
+    /** A value from MIA POS as it may go into an order note: letters, digits and a few signs, at most 64. */
+    private function noteValue($value)
+    {
+        return substr(preg_replace('/[^A-Za-z0-9 ._:+-]/', '', (string)$value), 0, 64);
+    }
+
+    /**
+     * Verifies the callback signature with the MIA POS public key kept in the shop's cache. The key is
+     * fetched when there is none or it is older than PUBLIC_KEY_TTL, and once more when the signature does not
+     * match a key older than PUBLIC_KEY_MIN_AGE (MIA POS may have changed the key). The shop's cache may drop
+     * the key sooner (OpenCart 3 keeps cache entries for an hour by default); it is then fetched again.
+     *
+     * @throws Exception When the key cannot be fetched or parsed.
+     */
+    private function verifySignature($sdk, $resultStr, $signature)
+    {
+        $cacheKey = 'mia_pos_public_key.' . md5((string)$this->config->get('payment_mia_base_url'));
+        $now = time();
+        $cached = $this->cache->get($cacheKey);
+        if (is_array($cached) && isset($cached['key'], $cached['fetched_at']) && is_string($cached['key'])
+            && $now - (int)$cached['fetched_at'] < self::PUBLIC_KEY_TTL
+        ) {
+            try {
+                $verified = $sdk->verifySignatureWithKey($resultStr, $signature, $cached['key']);
+            } catch (Exception $e) {
+                $verified = false;
+            }
+            if ($verified) {
+                return true;
+            }
+            if ($now - (int)$cached['fetched_at'] < self::PUBLIC_KEY_MIN_AGE) {
+                return false;
+            }
+        }
+
+        $publicKey = $sdk->getPublicKey();
+        // Throws when the key cannot be parsed, so a broken key is never kept.
+        $verified = $sdk->verifySignatureWithKey($resultStr, $signature, $publicKey);
+        $this->cache->set($cacheKey, ['key' => $publicKey, 'fetched_at' => $now]);
+        return $verified;
     }
 
     /**
@@ -817,13 +918,23 @@ class ControllerExtensionPaymentMia extends Controller
     /** Takes the database lock of the order, waiting for another request that holds it. */
     private function lockOrder($orderId)
     {
-        $query = $this->db->query("SELECT GET_LOCK('mia_pos_order_" . (int)$orderId . "', " . (int)self::ORDER_LOCK_SECONDS . ") AS locked");
+        $query = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($this->lockName($orderId)) . "', " . (int)self::ORDER_LOCK_SECONDS . ") AS locked");
         return isset($query->row['locked']) && (int)$query->row['locked'] === 1;
     }
 
     private function unlockOrder($orderId)
     {
-        $this->db->query("SELECT RELEASE_LOCK('mia_pos_order_" . (int)$orderId . "') AS released");
+        $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->lockName($orderId)) . "') AS released");
+    }
+
+    /**
+     * The name of the order lock. GET_LOCK names are shared by the whole MySQL server, so the database name and
+     * the table prefix keep shops on one server apart. At most 64 characters, the MySQL limit.
+     */
+    private function lockName($orderId)
+    {
+        $shop = substr(sha1((defined('DB_DATABASE') ? DB_DATABASE : '') . '|' . DB_PREFIX), 0, 16);
+        return 'mia_pos_' . $shop . '_' . (int)$orderId;
     }
 
     /** A received text as it may go to the log: control characters replaced, cut to a bounded length. */
@@ -836,11 +947,14 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * Builds the string MIA POS signs: the values of the result fields sorted by name, joined with ';'.
      * Field names and the separator are not signed, so only the fields MIA POS signs are accepted and no
-     * value may contain ';'; otherwise a re-split body could carry the signature of another result.
+     * value may contain ';'; otherwise a re-split body could carry the signature of another result. The
+     * fields every result carries must be present and not empty, so values cannot be moved between optional
+     * fields.
      *
-     * @throws InvalidArgumentException For a field MIA POS does not sign or a value that cannot be signed.
+     * @throws InvalidArgumentException For a field MIA POS does not sign, a value that cannot be signed or a
+     *                                  missing required field.
      */
-    private function formSignStringByResult($result_data, $order_id)
+    private function formSignStringByResult($result_data)
     {
         $signedFields = [
             'amount', 'currency', 'orderId', 'paymentDate', 'paymentId',
@@ -860,6 +974,11 @@ class ControllerExtensionPaymentMia extends Controller
         if (!empty($invalidFields)) {
             throw new InvalidArgumentException('Result fields not signed by MIA POS or not signable: ' . implode(', ', $invalidFields));
         }
+        foreach (['terminalId', 'orderId', 'paymentId', 'status', 'amount', 'currency'] as $requiredField) {
+            if (!isset($result_data[$requiredField]) || (string)$result_data[$requiredField] === '') {
+                throw new InvalidArgumentException('Required result field missing or empty: ' . $requiredField);
+            }
+        }
 
         // A null field is left out, as MIA POS does when it signs.
         $result_data = array_filter($result_data, function ($value) {
@@ -877,7 +996,6 @@ class ControllerExtensionPaymentMia extends Controller
             }, array_keys($result_data), $result_data)
         );
 
-        $this->logIfDebug("Mia Pos sign str for order_id: $order_id, signature: " . $this->logText($result_str), 'info');
         return $result_str;
     }
 

@@ -34,15 +34,34 @@ class MiaPosSdk
         return $this->apiClient->getPaymentStatus($token, $paymentId);
     }
 
-    public function verifySignature($result_str, $signature)
+    /**
+     * Fetches the public key MIA POS signs callbacks with. The key is not secret, so the shop may cache it.
+     */
+    public function getPublicKey()
     {
         $token = $this->getAccessToken();
         $publicKey = $this->apiClient->getPublicKey($token);
 
-        if (!isset($publicKey)) {
-            throw new Exception('Public key is missing in the response: ' . $publicKey);
+        if (!is_string($publicKey) || $publicKey === '') {
+            throw new Exception('Public key is missing in the response.');
         }
 
+        return $publicKey;
+    }
+
+    public function verifySignature($result_str, $signature)
+    {
+        return $this->verifySignatureWithKey($result_str, $signature, $this->getPublicKey());
+    }
+
+    /**
+     * Verifies the signature with a public key the shop already has, without calling the API.
+     */
+    public function verifySignatureWithKey($result_str, $signature, $publicKey)
+    {
+        if (!is_string($publicKey) || $publicKey === '') {
+            throw new Exception('Public key is missing.');
+        }
 
         $publicKeyPem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split($publicKey, 64, "\n") . "-----END PUBLIC KEY-----";
         $publicKeyResource = openssl_pkey_get_public($publicKeyPem);
