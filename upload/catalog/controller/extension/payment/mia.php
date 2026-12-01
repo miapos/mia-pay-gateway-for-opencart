@@ -273,7 +273,8 @@ class ControllerExtensionPaymentMia extends Controller
             $result = $callbackData['result'];
 
             if (!$sdk) {
-                $this->logIfDebug("MIA POS callback: SDK is not configured", 'error');
+                // Logged whatever the log settings: every callback fails until the module is configured.
+                $this->logError('MIA POS callback: SDK is not configured');
                 http_response_code(500);
                 echo 'Configuration error';
                 return;
