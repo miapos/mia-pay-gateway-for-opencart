@@ -936,15 +936,17 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * Ids of the MIA POS payments that completed the order, oldest first, read from the staff history entries
-     * the module writes when a payment completes the order (in the current form and in the form of versions
-     * before 1.0.1). Empty when no MIA POS payment completed it (paid by other means).
+     * Ids of the MIA POS payments that completed the order, oldest first, read from the history entries the
+     * module writes when a payment completes the order: a note for the staff in the current form, and the
+     * entry sent to the customer in the form of versions before 1.0.1. Only entries with the exact start and
+     * the customer notification flag the module writes them with count. Empty when no MIA POS payment
+     * completed it (paid by other means).
      *
      * @return string[]
      */
     private function getPayingPaymentIds($orderId)
     {
-        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND (comment LIKE 'MIA POS Success, source %' OR comment LIKE 'Source %Success mia_payment_info: %') ORDER BY order_history_id ASC");
+        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND ((comment LIKE 'MIA POS Success, source %' AND notify = '0') OR (comment LIKE 'Source %Success mia_payment_info: %' AND notify = '1')) ORDER BY order_history_id ASC");
         $ids = [];
         foreach ($query->rows as $row) {
             $id = $this->paidPaymentIdOfNote((string)$row['comment']);
@@ -1035,14 +1037,15 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * Every MIA POS payment this shop started for the order, oldest first, as written to the order history
-     * by pay(). Only a whole comment in that exact form counts, so text quoted inside another comment (an
-     * error message, for one) is never taken for a payment.
+     * by pay(). Only a whole comment in that exact form, in an entry not sent to the customer (as pay() writes
+     * it), counts, so text quoted inside another comment (an error message, for one) or a customer-visible
+     * entry another extension writes is never taken for a payment.
      *
      * @return array[] [['paymentId' => string, 'salt' => string], ...]
      */
     private function getStartedPayments($orderId)
     {
-        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment LIKE 'mia_payment_id: %' ORDER BY order_history_id ASC");
+        $query = $this->db->query("SELECT comment FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment LIKE 'mia_payment_id: %' AND notify = '0' ORDER BY order_history_id ASC");
         $payments = [];
         foreach ($query->rows as $row) {
             if (preg_match('/^mia_payment_id: (\S+), redirect_salt: (\S+)$/', $row['comment'], $matches)) {
