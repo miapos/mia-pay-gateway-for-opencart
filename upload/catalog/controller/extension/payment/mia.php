@@ -566,7 +566,9 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
-            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            // The API shows the payment as successful: the buyer has paid. Not an error, also when the status could
+            // not be changed (an event handler blocked it, for one), so the buyer does not pay again.
+            $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
 
