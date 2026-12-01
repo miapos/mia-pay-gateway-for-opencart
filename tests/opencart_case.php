@@ -75,7 +75,10 @@ $GLOBALS['H'] = array(
     'throw_before_status' => !empty($state['throw_before_status']),
     'sdk_missing' => !empty($state['sdk_missing']),
     'db_error' => isset($state['db_error']) ? $state['db_error'] : null,
-    'log_fails' => !empty($state['log_fails']),
+    // Log entries written before the log fails (null: it does not fail).
+    'log_fails' => !isset($state['log_fails']) || $state['log_fails'] === false ? null : ($state['log_fails'] === true ? 0 : (int)$state['log_fails']),
+    'log_writes' => 0,
+    'outage' => false,
     'key_down' => !empty($state['key_down']),
     'lock' => isset($state['lock']) ? $state['lock'] : 'ok',
     'mia_order' => !isset($state['mia_order']) || $state['mia_order'],
@@ -158,10 +161,11 @@ class Log
 {
     public function __construct($f) {}
 
-    /** Scenario 'log_fails': the log file cannot be written for the entries logged as errors. */
+    /** Scenario 'log_fails': the log file cannot be written, for every entry or every entry after the first ones. */
     public function write($m)
     {
-        if ($GLOBALS['H']['log_fails'] && strpos($m, 'mia error: ') === 0) {
+        $H = &$GLOBALS['H'];
+        if ($H['log_fails'] !== null && ++$H['log_writes'] > $H['log_fails']) {
             throw new Exception('HARNESS_LOG_DETAIL fopen(/var/www/storage/logs/mia_pos_pay.log): Failed to open stream: Permission denied');
         }
         $GLOBALS['H']['log'][] = $m;
@@ -199,10 +203,23 @@ class H_Language
     public function get($k) { return $k === 'text_payment_failed' ? 'text_payment_failed: %s' : $k; }
 }
 
+/**
+ * Scenarios db_error down and persistent: once the outage has begun, every database call fails; GET_LOCK and
+ * RELEASE_LOCK ($isLock) only when the connection is lost (down).
+ */
+function h_outage($isLock = false)
+{
+    $H = $GLOBALS['H'];
+    if ($H['outage'] && (!$isLock || $H['db_error'] === 'down')) {
+        throw new Exception(h_db_error_text('opencart', 'HARNESS_SQL_DETAIL MySQL server has gone away', 2006, true));
+    }
+}
+
 class H_OrderModel
 {
     public function getOrder($id)
     {
+        h_outage();
         if ((int)$id !== 5) {
             return false;
         }
@@ -217,13 +234,25 @@ class H_OrderModel
      */
     public function addOrderHistory($id, $status, $comment = '', $notify = false)
     {
+        h_outage();
         $H = &$GLOBALS['H'];
-        if ($H['db_error'] === 'exception' || $H['db_error'] === 'error') {
-            // A database error before anything is saved; its text holds SQL details.
+        if ($H['db_error'] === 'down' || $H['db_error'] === 'persistent') {
+            // The outage begins (with the connection, MySQL drops the named locks).
+            $H['outage'] = true;
+            if ($H['db_error'] === 'down') {
+                $H['held'] = 0;
+            }
+            h_outage();
+        }
+        if (in_array($H['db_error'], array('exception', 'plain', 'error'), true)) {
+            // An error before anything is saved: a database error, whose text holds the SQL statement (as the
+            // mysqli driver words it, or a driver's plain form), or a PHP TypeError.
             $kind = $H['db_error'];
             $H['db_error'] = null;
-            $message = "HARNESS_SQL_DETAIL Duplicate entry for key 'PRIMARY' in INSERT INTO oc_order_history";
-            throw $kind === 'error' ? new TypeError($message) : new Exception($message);
+            if ($kind === 'error') {
+                throw new TypeError("HARNESS_SQL_DETAIL addOrderHistory(): Argument #2 must be of type int, called in /var/www/shop/catalog/model/checkout/order.php");
+            }
+            throw new Exception(h_db_error_text($kind === 'plain' ? 'plain' : 'opencart', "HARNESS_SQL_DETAIL Duplicate entry '7' for key 'PRIMARY'", 1062));
         }
         if ($H['throw_before_status'] && (string)$status === '2') {
             // The shop fails before anything is saved (an extension's event, for one).
@@ -306,10 +335,11 @@ class H_DB
 
     public function query($sql)
     {
+        h_outage(strpos($sql, 'GET_LOCK') !== false || strpos($sql, 'RELEASE_LOCK') !== false);
         if ($GLOBALS['H']['db_error'] === 'token_read' && strpos($sql, "LIKE 'mia_payment_id: %'") !== false) {
             // Scenario db_error token_read: the payments started for the order (with their tokens) cannot be read.
             $GLOBALS['H']['db_error'] = null;
-            throw new Exception("HARNESS_SQL_DETAIL Too many connections; SELECT comment FROM oc_order_history WHERE order_id = '5'");
+            throw new Exception(h_db_error_text('opencart', 'HARNESS_SQL_DETAIL Too many connections', 1040));
         }
         if (preg_match("/(GET_LOCK|RELEASE_LOCK)\\('((?:[^'\\\\]|\\\\.)*)'/", $sql, $m)) {
             $GLOBALS['H']['lock_names'][] = stripslashes($m[2]);

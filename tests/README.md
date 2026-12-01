@@ -17,6 +17,8 @@ docker run --rm --network none -v "$PWD":/m:ro php:8.3-cli sh /m/tests/run.sh /m
 
 With PHP 7.2 or newer (with the openssl extension) installed locally: `sh tests/run.sh`.
 
+To run these tests against the module of an older commit, check that commit out and pass its tree: `git worktree add /tmp/old <commit>`, then `sh tests/run.sh /tmp/old`. An archive made with `git archive` does not do: it leaves `tests/` out.
+
 The last line is `ALL PASSED` and the exit code is 0 when every check passes; a failed check is printed as a `FAIL` line with what was expected.
 
 ## Data

@@ -72,10 +72,11 @@ function h_customer_notes_clean($r)
  * recorded as the one that paid the order; marker_first: it was recorded before (CS-Cart) or with (OpenCart)
  * the change to the paid status. new_rows: OpenCart order history entries added. recorded: the new payment
  * is saved; no_changes: no status change; no_text: text nothing the buyer or the order history shows may
- * hold; shown: text the buyer is shown; locks: order lock attempts; released: the order lock was taken and
- * every lock taken was released; rebuilds: the order rebuilt from a cart
+ * hold; shown: text the buyer is shown; redirect_url: where the buyer is sent; locks: order lock attempts;
+ * released: the order lock was taken and no lock is left held; rebuilds: the order rebuilt from a cart
  * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart); method_loads: payment methods loaded
- * (CS-Cart).
+ * (CS-Cart). Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
+ * statement of a database error (the buyer's e-mail and the token in it).
  */
 function h_extras_ok($r, $x, $plugin)
 {
@@ -149,6 +150,15 @@ function h_extras_ok($r, $x, $plugin)
     }
     if (isset($x['shown']) && strpos($shown, $x['shown']) === false) {
         $bad[] = 'buyer is not shown ' . $x['shown'] . ': ' . $shown;
+    }
+    if (isset($x['redirect_url']) && $r['redirect_url'] !== $x['redirect_url']) {
+        $bad[] = 'buyer sent to ' . var_export($r['redirect_url'], true);
+    }
+    $everything = $logs . $r['errlog'] . $shown . $staff . json_encode($r['customer_notes']);
+    foreach (array(H_SQL_EMAIL, H_SQL_TOKEN) as $statementValue) {
+        if (strpos($everything, $statementValue) !== false) {
+            $bad[] = 'a log or the buyer gets the statement of a database error (' . $statementValue . ')';
+        }
     }
     if (isset($x['locks']) && (int)$r['locks'] !== $x['locks']) {
         $bad[] = 'order lock attempts=' . $r['locks'];
@@ -264,6 +274,17 @@ foreach (array_keys(h_pay_cases()) as $name) {
         sprintf('(expected %s %d) %s %s %s', $e[0], $e[1], $xBad, is_array($r) ? $r['error'] : '', $stdout));
 }
 
-printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 1 neutral + %d payment start checks)\n", $plugin, PHP_VERSION, $pass, $fail,
+// Every scenario runs for at least one of the two modules: one with a null expectation for both runs nowhere.
+$nowhere = array();
+foreach (array('h_expect' => h_cases(), 'h_redirect_expect' => h_redirect_cases(), 'h_pay_expect' => h_pay_cases()) as $expect => $cases) {
+    foreach (array_keys($cases) as $name) {
+        if ($expect($name, 'cscart') === null && $expect($name, 'opencart') === null) {
+            $nowhere[] = $name;
+        }
+    }
+}
+h_report(!$nowhere, 'every_case_runs_for_a_module', $nowhere ? 'not run: ' . implode(', ', $nowhere) : 'yes', '');
+
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 1 neutral + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
     $ran['callback'], $ran['return'], $ran['payment']);
 exit($fail ? 1 : 0);

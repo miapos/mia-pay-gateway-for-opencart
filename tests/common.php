@@ -13,6 +13,35 @@ define('H_P_NEW', '55555555-5555-4555-8555-555555555555');
 // A transaction id the buyer posted with the order: no MIA POS payment has it.
 define('H_P_PLANTED', '77777777-7777-4777-8777-777777777777');
 define('H_DATE', '2026-11-30T10:00:00');
+// A buyer's e-mail and a return token in the statement of a database error: no log may hold them.
+define('H_SQL_EMAIL', 'harness.buyer@example.invalid');
+define('H_SQL_TOKEN', 'HARNESSTOKEN5f1c2e9a7b3d4c6e8f0a');
+
+/**
+ * The statement of a database error, with the buyer's data and the return token in it: an UPDATE, or ($set) a
+ * statement without the words the plugins cut at, so only the shop's mark before the statement removes it.
+ */
+function h_db_statement($set = false)
+{
+    $values = "email = '" . H_SQL_EMAIL . "', details = 'redirect_salt: " . H_SQL_TOKEN . "'";
+    return $set ? 'SET @harness_order = 5, @' . str_replace(', ', ', @', $values) : "UPDATE hx_orders SET $values WHERE order_id = 5";
+}
+
+/**
+ * A database error as the shop's driver words it: CS-Cart (error, code, statement in <p>), OpenCart mysqli, or
+ * 'plain' (a driver that adds the statement after the text).
+ */
+function h_db_error_text($form, $error, $code, $set = false)
+{
+    if ($form === 'cscart') {
+        return "$error <b>($code)</b><p>" . h_db_statement($set) . '</p>';
+    }
+    if ($form === 'opencart') {
+        return "Error: $error<br />Error No: $code<br />" . h_db_statement($set);
+    }
+    // This driver's statement is written in lower case.
+    return "SQLSTATE[HY000]: $error: " . str_replace(array('UPDATE', ' SET ', 'WHERE'), array('update', ' set ', 'where'), h_db_statement($set));
+}
 
 function h_keys($which = '')
 {
@@ -138,11 +167,15 @@ function h_token($i)
  * anything is saved. 'params_unreadable': CS-Cart, the stored settings of the payment methods cannot be read
  * without loading the method. 'sdk_missing': OpenCart, the module has no API settings. 'restore_fails':
  * CS-Cart, putting back the order's earlier paying payment record fails (the second write of the record).
- * 'db_error': exception, the database fails (its text holds SQL); error, a PHP TypeError. CS-Cart: from the
- * write of the paying payment record (callback, return) or from saving the started payment (payment start),
- * the TypeError from the status change; OpenCart: both from the first order history entry. token_read, the
- * database fails reading the return token. 'log_fails': the shop's log fails for the entries logged as errors
- * (CS-Cart its database log, OpenCart its log file).
+ * 'db_error': exception, the database fails (its text, in the shop's form, holds the statement with the buyer's
+ * data and a token); plain, the same in the form of a driver without a mark before the statement; error, a PHP
+ * TypeError. CS-Cart: from the write of the paying payment record (callback, return) or from saving the
+ * started payment (payment start), the TypeError from the status change; OpenCart: all from the first order
+ * history entry. token_read, the database fails reading the return token. down, persistent: from that same
+ * point on the database stays down and every later call fails ('down': the connection is lost, and MySQL drops
+ * the named locks with it; 'persistent': the tables fail, the named locks still work). 'log_fails': the shop's
+ * log (CS-Cart its database log, OpenCart its log file) fails for every entry, or, a number, for every entry
+ * after that many.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
  * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not apply to.
  */
@@ -474,11 +507,28 @@ function h_cases()
             'errlog' => 'could not be put back: HARNESS_RESTORE_DETAIL')),
         'opencart' => null,
     ));
-    // The log fails too while the callback's error is handled: still a 500, so MIA POS retries; the entry and
-    // the log failure go to the PHP error log.
+    // A database exception while the callback completes the order (its text holds the statement, in the
+    // shop's form or in a driver's plain one): a 500, so MIA POS retries, and the log gets the error without
+    // the statement.
+    foreach (array('exception', 'plain') as $kind) {
+        $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
+        $c['callback_database_' . $kind . '_statement_not_logged'] = array($s, $vic, null, array(500, 'pending', array(H_P_VIC), null, null, true,
+            array('no_note' => true, 'log' => 'HARNESS_SQL_DETAIL')));
+    }
+    // The log fails for every entry, and the callback fails: still a 500, so MIA POS retries; the entry and the
+    // log failure go to the PHP error log. CS-Cart fails at its first entry already, before the API is asked.
     $s = $base; $s['throw_before_status'] = true; $s['log_fails'] = true; $s['debug'] = false;
-    $c['callback_log_fails_still_500'] = array($s, $vic, null, array(500, 'pending', array(H_P_VIC), null, null, true,
-        array('marker' => '', 'no_note' => true, 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL')));
+    $x = array('marker' => '', 'no_note' => true, 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL');
+    $c['callback_log_fails_still_500'] = array($s, $vic, null, array(
+        'opencart' => array(500, 'pending', array(H_P_VIC), null, null, true, $x),
+        'cscart' => array(500, 'pending', array(), null, null, true, $x),
+    ));
+    // CS-Cart: its first two entries are written, then the log fails while the callback's error is handled.
+    $s['log_fails'] = 2;
+    $c['callback_log_fails_from_error_handling'] = array($s, $vic, null, array(
+        'cscart' => array(500, 'pending', array(H_P_VIC), null, null, true, $x),
+        'opencart' => null,
+    ));
     // OpenCart: a module without API settings fails every callback: logged whatever the log settings.
     $s = $base; $s['sdk_missing'] = true; $s['debug'] = false;
     $c['sdk_not_configured_logged_debug_off'] = array($s, $vic, null, array(
@@ -646,11 +696,11 @@ function h_redirect_cases()
         array('note' => 'possible double payment', 'notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
     $s = $base; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC;
     $c['r_paid_by_same_payment_meanwhile'] = array($s, array('paid', array(H_P_VIC), 'success', null, true, array('no_note' => true)));
-    // A database exception (its text holds the SQL query) or a PHP TypeError while the return completes the
-    // order: the buyer and the order history get no error text, the detail goes to the log, the order lock is
-    // released and the order, still waiting for payment, is left to the callback: the neutral "being
-    // processed" message.
-    foreach (array('exception', 'error') as $kind) {
+    // A database exception (its text holds the SQL statement, in the shop's form or in a driver's plain one)
+    // or a PHP TypeError while the return completes the order: the buyer and the order history get no error
+    // text, the detail goes to the log without the statement, the order lock is released and the order, still
+    // waiting for payment, is left to the callback: the neutral "being processed" message.
+    foreach (array('exception', 'plain', 'error') as $kind) {
         $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
         $x = array('no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'HARNESS_SQL_DETAIL', 'released' => true, 'marker' => '');
         $c['r_database_' . $kind . '_text_not_shown'] = array($s, array(
@@ -661,20 +711,31 @@ function h_redirect_cases()
     // The token cannot be read (the database fails): the answer of a token that does not match, nothing about
     // the order is read.
     $s = $base; $s['db_error'] = 'token_read'; $s['debug'] = false;
-    $x = array('no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'could not be checked: HARNESS_SQL_DETAIL');
+    $x = array('no_text' => 'HARNESS_SQL_DETAIL');
     $c['r_token_read_fails'] = array($s, array(
-        'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', true, $x),
-        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true, $x + array('locks' => 0)),
+        'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', true,
+            $x + array('log' => 'could not be checked: HARNESS_SQL_DETAIL Too many connections (1040) (SQL statement not logged)')),
+        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true,
+            $x + array('locks' => 0, 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL Too many connections Error No: 1040 (SQL statement not logged)')),
     ));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['r_error_after_status_change_success_page'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('no_text' => 'HARNESS',
         'log' => 'the order mail could not be sent', 'released' => true, 'marker' => H_P_VIC)));
-    // The log fails too while the error is handled: the buyer still gets the neutral message only, and the
-    // entry goes to the PHP error log.
+    // The log fails for every entry, and the return fails: the buyer still gets the neutral message only, and
+    // the entry goes to the PHP error log. CS-Cart fails at its first entry already, before the API is asked.
     $s = $base; $s['db_error'] = 'error'; $s['log_fails'] = true; $s['debug'] = false;
-    $c['r_log_fails_in_error_handling'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('no_text' => 'HARNESS',
-        'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL', 'released' => true, 'marker' => '')));
+    $x = array('no_text' => 'HARNESS', 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL', 'marker' => '');
+    $c['r_log_fails_in_error_handling'] = array($s, array(
+        'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, $x + array('released' => true)),
+        'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', true, $x + array('locks' => 0)),
+    ));
+    // CS-Cart: its first two entries are written, then the log fails while the return's error is handled.
+    $s['log_fails'] = 2;
+    $c['r_log_fails_from_error_handling'] = array($s, array(
+        'cscart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, $x + array('released' => true)),
+        'opencart' => null,
+    ));
     return $c;
 }
 
@@ -718,9 +779,8 @@ function h_redirect_expect($name, $plugin)
 /**
  * Payment start for order 5 (CS-Cart processPaymentRequest, OpenCart pay()). 'create': throw (default) | ok |
  * error_with_details (the API error text holds a URL and a marker). Expectation: (status, createPayment calls,
- * optional extras: recorded = the new payment is saved for the order, no_changes = no status change,
- * no_text = text nothing the buyer or the order history shows may hold, log = text the log must hold); per
- * plugin where they differ, null for a plugin the case does not apply to.
+ * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not
+ * apply to.
  */
 function h_pay_cases()
 {
@@ -753,11 +813,12 @@ function h_pay_cases()
     // add-on only for the orders of its own payment methods).
     $s = $base; $s['mia_order'] = false;
     $c['p_order_of_other_method_gets_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_invalid_session')), 'cscart' => array('pending', 1)));
-    // A database exception (its text holds the SQL query), or a PHP TypeError, while the payment starts under
-    // the order lock: the buyer (and the OpenCart order history) get one fixed text of the module, the detail
-    // goes to the log, and the order lock is released. CS-Cart: the exception comes from saving the payment,
-    // the TypeError from the status change after it; OpenCart: both from the first order history entry.
-    foreach (array('exception', 'error') as $kind) {
+    // A database exception (its text holds the SQL statement, in the shop's form or in a driver's plain one),
+    // or a PHP TypeError, while the payment starts under the order lock: the buyer (and the OpenCart order
+    // history) get one fixed text of the module, the detail goes to the log without the statement, and the
+    // order lock is released. CS-Cart: the exceptions come from saving the payment, the TypeError from the
+    // status change after it; OpenCart: all from the first order history entry.
+    foreach (array('exception', 'plain', 'error') as $kind) {
         $s = $base; $s['create'] = 'ok'; $s['db_error'] = $kind; $s['debug'] = false;
         $x = array('no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'HARNESS_SQL_DETAIL', 'shown' => 'error_payment_start', 'released' => true);
         $c['p_database_' . $kind . '_text_not_shown'] = array($s, array(
@@ -765,10 +826,51 @@ function h_pay_cases()
             'cscart' => array('pending', 1, $x + array('recorded' => $kind === 'error', 'errlog' => 'HARNESS_SQL_DETAIL')),
         ));
     }
-    // The log fails too while the database exception is handled: the buyer still gets the fixed text.
+    // The log fails for every entry, and the database exception is handled: the buyer still gets the fixed
+    // text. CS-Cart fails at its first entry already, before the payment is created.
     $s = $base; $s['create'] = 'ok'; $s['db_error'] = 'exception'; $s['log_fails'] = true; $s['debug'] = false;
-    $c['p_log_fails_in_error_handling'] = array($s, array('pending', 1, array('no_text' => 'HARNESS', 'shown' => 'error_payment_start',
-        'recorded' => false, 'released' => true, 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL')));
+    $x = array('no_text' => 'HARNESS', 'shown' => 'error_payment_start', 'recorded' => false,
+        'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL');
+    $c['p_log_fails_in_error_handling'] = array($s, array(
+        'opencart' => array('pending', 1, $x + array('released' => true)),
+        'cscart' => array('pending', 0, $x + array('locks' => 0)),
+    ));
+    // CS-Cart: its first entry is written, then the log fails while the database exception is handled.
+    $s['log_fails'] = 1;
+    $c['p_log_fails_from_error_handling'] = array($s, array(
+        'cscart' => array('pending', 1, $x + array('released' => true)),
+        'opencart' => null,
+    ));
+    // The database goes down while the payment starts, after the order lock is taken, and stays down (see
+    // 'db_error' down and persistent at h_cases()). The buyer still gets the failure page with the fixed text,
+    // nothing shows or logs the statement, and no order lock is left held. OpenCart: the note on the failed
+    // start cannot be added, and taking its lock fails too when the connection is lost. CS-Cart reads its
+    // texts and writes its log through the database as well: the buyer gets the English text, the entries go
+    // to the PHP error log.
+    foreach (array('down' => 1, 'persistent' => 2) as $kind => $ocLocks) {
+        $s = $base; $s['create'] = 'ok'; $s['db_error'] = $kind; $s['debug'] = false;
+        $x = array('no_text' => 'HARNESS', 'recorded' => false, 'released' => true);
+        $c['p_database_' . $kind . '_failure_page'] = array($s, array(
+            'opencart' => array('pending', 1, $x + array('shown' => 'error_payment_start', 'redirect_url' => 'checkout/failure', 'locks' => $ocLocks,
+                'log' => 'the note on the failed payment start could not be added: Error: HARNESS_SQL_DETAIL')),
+            'cscart' => array('pending', 1, $x + array('shown' => 'The payment could not be started', 'redirect_url' => 'checkout.checkout', 'locks' => 1,
+                'php_errlog' => 'could not be started: HARNESS_SQL_DETAIL')),
+        ));
+    }
+    // A buyer error (a text of the module) while the log fails: the buyer gets that text, the entry goes to
+    // the PHP error log. CS-Cart logs it as an event; OpenCart, with debug on, fails at its first log entry
+    // already, before the buyer error, and gives the fixed text. With the first entry written, OpenCart logs
+    // the buyer error with debug on only, and that entry fails.
+    $s = $base; $s['status'] = 'paid'; $s['log_fails'] = true;
+    $c['p_buyer_error_log_fails'] = array($s, array(
+        'cscart' => array('paid', 0, array('shown' => 'error_invalid_session', 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL')),
+        'opencart' => array('paid', 0, array('shown' => 'error_payment_start', 'php_errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL')),
+    ));
+    $s = $base; $s['status'] = 'paid'; $s['log_fails'] = 1;
+    $c['p_buyer_error_log_fails_after_first'] = array($s, array(
+        'opencart' => array('paid', 0, array('shown' => 'error_invalid_session', 'php_errlog' => '; entry: Payment error for order ID: 5 - error_invalid_session')),
+        'cscart' => array('paid', 0, array('shown' => 'error_invalid_session')),
+    ));
     // CS-Cart: starting the payment does not rebuild the order from a cart, for a guest neither.
     $s = $base; $s['create'] = 'ok'; $s['guest'] = true;
     $c['p_guest_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
