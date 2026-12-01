@@ -786,7 +786,7 @@ class ControllerExtensionPaymentMia extends Controller
                 if (!$payingIds) {
                     return 'paid_unmarked';
                 }
-                return $this->hasPaymentId($payingIds, $payId) ? 'already_paid' : 'paid_by_other';
+                return $this->isLastPayingPayment($payingIds, $payId) ? 'already_paid' : 'paid_by_other';
             }
             if (!$this->isAwaitingPayment($orderInfo)) {
                 return 'not_awaiting';
@@ -968,10 +968,14 @@ class ControllerExtensionPaymentMia extends Controller
             : 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment';
     }
 
-    /** The id list holds the payment id, letter case aside. */
-    private function hasPaymentId(array $ids, $payId)
+    /**
+     * The payment is the last one recorded as paying the order, letter case aside: the one that paid it. An
+     * earlier record can be left by a completion whose status change did not hold: a payment recorded only
+     * there did not pay the order.
+     */
+    private function isLastPayingPayment(array $ids, $payId)
     {
-        return in_array(strtolower((string)$payId), array_map('strtolower', $ids), true);
+        return $ids && strtolower((string)end($ids)) === strtolower((string)$payId);
     }
 
     /**
