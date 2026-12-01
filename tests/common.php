@@ -136,9 +136,14 @@ function h_token($i)
  * OpenCart, a success note of this payment from a completion whose status change did not hold, before the
  * 'paid_by' one. 'throw_before_status': the shop fails while it changes the order to the paid status, before
  * anything is saved. 'params_unreadable': CS-Cart, the stored settings of the payment methods cannot be read
- * without loading the method. 'sdk_missing': OpenCart, the module has no API settings.
+ * without loading the method. 'sdk_missing': OpenCart, the module has no API settings. 'restore_fails':
+ * CS-Cart, putting back the order's earlier paying payment record fails (the second write of the record).
+ * 'db_error', CS-Cart: exception, the database fails writing the paying payment record (callback, return)
+ * or saving the started payment (payment start); error, a PHP TypeError from the status change; token_read,
+ * the database fails reading the return token. 'log_fails': CS-Cart, the database log fails for the entries
+ * logged as errors.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
- * optional extras, see h_extras_ok()).
+ * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not apply to.
  */
 function h_cases()
 {
@@ -187,8 +192,12 @@ function h_cases()
     $c['api_other_order'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
     $s = $base; $s['api'] = 'down';
     $c['api_unreachable'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    // The status cannot be changed. CS-Cart: the order keeps the record of its paying payment it had (none).
     $s = $base; $s['fail_update'] = true;
-    $c['order_update_fails'] = array($s, $vic, null, array(500, 'pending', array(H_P_VIC)));
+    $c['order_update_fails'] = array($s, $vic, null, array(
+        'cscart' => array(500, 'pending', array(H_P_VIC), null, null, false, array('marker' => '')),
+        'opencart' => array(500, 'pending', array(H_P_VIC)),
+    ));
     $s = $base; $s['lock'] = 'busy';
     $c['order_lock_busy'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
     // Another request marked the order paid while this one waited for the lock, recording no MIA POS payment
@@ -455,6 +464,15 @@ function h_cases()
     $s = $twoOk; $s['throw_before_status'] = true; $s['paid_by'] = H_P_VIC; $s['status'] = 'pending'; $s['debug'] = false;
     $c['exception_before_status_change_keeps_old_record'] = array($s, $old, null, array(500, 'pending', array(H_P_OLD), null, null, true,
         array('marker' => H_P_VIC, 'no_note' => true, 'log' => 'processing error')));
+    // CS-Cart: putting the earlier record back fails as well: that failure is logged, and the error that
+    // stopped the status change is the one the callback answers and logs. The record of this payment stays.
+    $s = $base; $s['throw_before_status'] = true; $s['restore_fails'] = true; $s['debug'] = false;
+    $c['exception_before_status_change_restore_fails'] = array($s, $vic, null, array(
+        'cscart' => array(500, 'pending', array(H_P_VIC), null, null, true, array('marker' => H_P_VIC, 'no_note' => true,
+            'log' => 'processing error, MIA POS will retry: HARNESS: a hook failed before the status change',
+            'errlog' => 'could not be put back: HARNESS_RESTORE_DETAIL')),
+        'opencart' => null,
+    ));
     // OpenCart: a module without API settings fails every callback: logged whatever the log settings.
     $s = $base; $s['sdk_missing'] = true; $s['debug'] = false;
     $c['sdk_not_configured_logged_debug_off'] = array($s, $vic, null, array(
@@ -482,7 +500,7 @@ function h_cases()
         array('no_log' => array('callback received', 'invalid signature'))));
     // CS-Cart: the order was placed with a second payment method of the same terminal: the API is asked
     // with that method's settings; other settings than the first method's are a configuration error. MIA POS
-    // retries the 500 for a day only: a successful payment also gets a staff note on the order.
+    // retries the 500 for about two days only: a successful payment also gets a staff note on the order.
     $s = $base; $s['method'] = 'other_settings'; $s['debug'] = false;
     $c['order_method_with_other_api_settings'] = array($s, $vic, null, array(
         'cscart' => array(500, 'pending', array(), 'payment ' . H_P_VIC . ' received but not applied (API settings of the payment methods differ)', null, true,
@@ -531,14 +549,16 @@ function h_cases()
 function h_neutral_redirect_cases($plugin)
 {
     $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer');
-    // CS-Cart keeps the token of the latest payment only: the return from an earlier payment is one of them.
-    return $plugin === 'cscart' ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success')) : $same;
+    // CS-Cart keeps the token of the latest payment only: the return from an earlier payment is one of them, and
+    // so is a return whose token cannot be read.
+    return $plugin === 'cscart' ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success', 'r_token_read_fails')) : $same;
 }
 
 /**
  * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
- * no status change); per plugin where they differ.
+ * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
+ * apply to.
  */
 function h_redirect_cases()
 {
@@ -621,6 +641,38 @@ function h_redirect_cases()
         array('note' => 'possible double payment', 'notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
     $s = $base; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC;
     $c['r_paid_by_same_payment_meanwhile'] = array($s, array('paid', array(H_P_VIC), 'success', null, true, array('no_note' => true)));
+    // CS-Cart: a database exception (its text holds the SQL query) or a PHP TypeError while the return completes
+    // the order: the buyer gets no error text, the detail goes to the log, the order lock is released and the
+    // order, still waiting for payment, is left to the callback: the neutral "being processed" message.
+    foreach (array('exception', 'error') as $kind) {
+        $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
+        $c['r_database_' . $kind . '_text_not_shown'] = array($s, array(
+            'cscart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('no_text' => 'HARNESS_SQL_DETAIL',
+                'log' => 'HARNESS_SQL_DETAIL', 'errlog' => 'HARNESS_SQL_DETAIL', 'released' => true, 'marker' => '')),
+            'opencart' => null,
+        ));
+    }
+    // CS-Cart: the token cannot be read (the database fails): the neutral answer, nothing about the order is read.
+    $s = $base; $s['db_error'] = 'token_read'; $s['debug'] = false;
+    $c['r_token_read_fails'] = array($s, array(
+        'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', true, array('no_text' => 'HARNESS_SQL_DETAIL',
+            'errlog' => 'could not be checked: HARNESS_SQL_DETAIL')),
+        'opencart' => null,
+    ));
+    // CS-Cart: the order is paid, then an error stops the return (a mail that cannot be sent): the success page.
+    $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
+    $c['r_error_after_status_change_success_page'] = array($s, array(
+        'cscart' => array('paid', array(H_P_VIC), 'success', null, false, array('no_text' => 'HARNESS',
+            'errlog' => 'the order mail could not be sent', 'released' => true, 'marker' => H_P_VIC)),
+        'opencart' => null,
+    ));
+    // CS-Cart: the log fails too while the error is handled: the buyer still gets the neutral message only.
+    $s = $base; $s['db_error'] = 'error'; $s['log_fails'] = true; $s['debug'] = false;
+    $c['r_log_fails_in_error_handling'] = array($s, array(
+        'cscart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('no_text' => 'HARNESS',
+            'errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL', 'released' => true, 'marker' => '')),
+        'opencart' => null,
+    ));
     return $c;
 }
 
@@ -643,25 +695,30 @@ function h_redirect_case($name)
     return array($state, array('orderId' => (string)$state['order'], 'salt' => $token));
 }
 
+/** The expectation for the plugin: its own when the case has one per plugin, null when it does not apply. */
+function h_plugin_expect($e, $plugin)
+{
+    return array_key_exists($plugin, $e) ? $e[$plugin] : $e;
+}
+
 function h_pay_expect($name, $plugin)
 {
     $cases = h_pay_cases();
-    $e = $cases[$name][1];
-    return isset($e[$plugin]) ? $e[$plugin] : $e;
+    return h_plugin_expect($cases[$name][1], $plugin);
 }
 
 function h_redirect_expect($name, $plugin)
 {
     $cases = h_redirect_cases();
-    $e = $cases[$name][1];
-    return isset($e[$plugin]) ? $e[$plugin] : $e;
+    return h_plugin_expect($cases[$name][1], $plugin);
 }
 
 /**
  * Payment start for order 5 (CS-Cart processPaymentRequest, OpenCart pay()). 'create': throw (default) | ok |
  * error_with_details (the API error text holds a URL and a marker). Expectation: (status, createPayment calls,
  * optional extras: recorded = the new payment is saved for the order, no_changes = no status change,
- * no_text = text nothing the buyer or the order history shows may hold, log = text the log must hold).
+ * no_text = text nothing the buyer or the order history shows may hold, log = text the log must hold); per
+ * plugin where they differ, null for a plugin the case does not apply to.
  */
 function h_pay_cases()
 {
@@ -706,6 +763,13 @@ function h_pay_cases()
             'cscart' => array('pending', 1, $x + array('recorded' => $kind === 'error', 'errlog' => 'HARNESS_SQL_DETAIL')),
         ));
     }
+    // CS-Cart: the log fails too while the database exception is handled: the buyer still gets the fixed text.
+    $s = $base; $s['create'] = 'ok'; $s['db_error'] = 'exception'; $s['log_fails'] = true; $s['debug'] = false;
+    $c['p_log_fails_in_error_handling'] = array($s, array(
+        'cscart' => array('pending', 1, array('no_text' => 'HARNESS', 'shown' => 'error_payment_start', 'recorded' => false, 'released' => true,
+            'errlog' => 'a log entry could not be written: HARNESS_LOG_DETAIL')),
+        'opencart' => null,
+    ));
     // CS-Cart: starting the payment does not rebuild the order from a cart, for a guest neither.
     $s = $base; $s['create'] = 'ok'; $s['guest'] = true;
     $c['p_guest_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
@@ -780,6 +844,5 @@ function h_case($name)
 function h_expect($name, $plugin)
 {
     $cases = h_cases();
-    $e = $cases[$name][3];
-    return isset($e[$plugin]) ? $e[$plugin] : $e;
+    return h_plugin_expect($cases[$name][3], $plugin);
 }

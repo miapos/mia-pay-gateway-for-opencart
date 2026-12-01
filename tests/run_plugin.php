@@ -1,7 +1,8 @@
 <?php
 // Runs every callback, buyer's return and payment start scenario of common.php through the module, each in
 // its own PHP process, and compares the outcome with the expectation. The same file in the CS-Cart and the
-// OpenCart module. Usage: php run_plugin.php <cscart|opencart> <module tree>
+// OpenCart module; a scenario whose expectation for the module is null does not apply to it and is not run.
+// Usage: php run_plugin.php <cscart|opencart> <module tree>
 require __DIR__ . '/common.php';
 
 $plugin = $argv[1];
@@ -9,6 +10,7 @@ $dir = $argv[2];
 $runner = __DIR__ . '/' . $plugin . '_case.php';
 $pass = 0;
 $fail = 0;
+$ran = array('callback' => 0, 'return' => 0, 'payment' => 0);
 
 function h_run($runner, $dir, $name)
 {
@@ -179,13 +181,17 @@ function h_report($ok, $name, $got, $detail)
 }
 
 foreach (array_keys(h_cases()) as $name) {
+    $e = h_expect($name, $plugin);
+    if ($e === null) {
+        continue;
+    }
+    $ran['callback']++;
     list($r, $stdout) = h_run($runner, $dir, $name);
     if (!is_array($r)) {
         h_report(false, $name, 'no result', $stdout);
         continue;
     }
     $got = sprintf('%s %s api=[%s] | %s', $r['code'], $r['status'], h_ids($r['api_calls']), substr(trim(preg_replace('/\s+/', ' ', $r['body'])), 0, 50));
-    $e = h_expect($name, $plugin);
     $x = isset($e[6]) ? $e[6] : array();
     if (in_array($name, h_presignature_cases(), true)) {
         $x['generic_400'] = true;
@@ -207,13 +213,17 @@ foreach (array_keys(h_cases()) as $name) {
 
 $neutral = array();
 foreach (array_keys(h_redirect_cases()) as $name) {
+    $e = h_redirect_expect($name, $plugin);
+    if ($e === null) {
+        continue;
+    }
+    $ran['return']++;
     list($r, $stdout) = h_run($runner, $dir, $name);
     if (!is_array($r)) {
         h_report(false, $name, 'no result', $stdout);
         continue;
     }
     $got = sprintf('%s api=[%s] page=%s msg=%s', $r['status'], h_ids($r['api_calls']), var_export($r['page'], true), var_export($r['error_key'], true));
-    $e = h_redirect_expect($name, $plugin);
     list($xOk, $xBad) = h_extras_ok($r, isset($e[5]) ? $e[5] : array(), $plugin);
     // CS-Cart: the "being processed" message is a notice, every other message an error.
     $typeOk = $plugin !== 'cscart' || $e[3] === null || !$r['notify_types']
@@ -238,8 +248,12 @@ h_report(count($neutral) === count(h_neutral_redirect_cases($plugin)) && count($
     count($views) . ' distinct answer(s) for ' . count($neutral) . ' cases', json_encode($neutral));
 
 foreach (array_keys(h_pay_cases()) as $name) {
-    list($r, $stdout) = h_run($runner, $dir, $name);
     $e = h_pay_expect($name, $plugin);
+    if ($e === null) {
+        continue;
+    }
+    $ran['payment']++;
+    list($r, $stdout) = h_run($runner, $dir, $name);
     list($xOk, $xBad) = is_array($r) ? h_extras_ok($r, isset($e[2]) ? $e[2] : array(), $plugin) : array(false, '');
     $ok = is_array($r) && $r['error'] === null && $r['status'] === $e[0] && (int)$r['create_calls'] === $e[1] && $xOk;
     h_report($ok, $name, sprintf('%s createPayment=%s', is_array($r) ? $r['status'] : '?', is_array($r) ? $r['create_calls'] : '?'),
@@ -247,5 +261,5 @@ foreach (array_keys(h_pay_cases()) as $name) {
 }
 
 printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 1 neutral + %d payment start checks)\n", $plugin, PHP_VERSION, $pass, $fail,
-    count(h_cases()), count(h_redirect_cases()), count(h_pay_cases()));
+    $ran['callback'], $ran['return'], $ran['payment']);
 exit($fail ? 1 : 0);
