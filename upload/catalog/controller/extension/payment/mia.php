@@ -592,29 +592,26 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * The buyer's return, with a valid token, stopped on an error: of the database (its text holds the SQL
      * query), of a mail or of an extension. The detail goes to the log only, and the order is read again: paid,
-     * the buyer sees the success page; still waiting for payment, the neutral "being processed" message (the
-     * callback completes the order); otherwise, or when the order cannot be read, the payment verification
-     * error.
+     * the buyer sees the success page; otherwise, or when the order cannot be read, the neutral "being
+     * processed" message, on the checkout page like the answer of a token that does not match. Not an error: a
+     * buyer who has paid and reads "payment verification failed" may pay again, while the callback, retried by
+     * MIA POS, completes the order once the database is back.
      */
     private function returnFailed($type, $orderId, $e)
     {
         $this->logSafely("{$type} URL: the return for order ID $orderId failed, order left to the callback: " . $this->logText($this->stripStatement($e->getMessage())));
-        $state = '';
+        $isPaid = false;
         try {
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
-            if ($orderInfo && $this->isPaidStatus($orderInfo)) {
-                $state = 'paid';
-            } elseif ($orderInfo && $this->isAwaitingPayment($orderInfo)) {
-                $state = 'awaiting';
-            }
+            $isPaid = $orderInfo && $this->isPaidStatus($orderInfo);
         } catch (Throwable $readError) {
             $this->logSafely("{$type} URL: order ID $orderId could not be read again: " . $this->logText($this->stripStatement($readError->getMessage())));
         }
-        if ($state === 'paid') {
+        if ($isPaid) {
             $this->response->redirect($this->url->link('checkout/success', '', true));
             return;
         }
-        $this->redirectWithError('checkout/checkout', $state === 'awaiting' ? 'text_payment_processing' : 'error_payment_verification');
+        $this->redirectWithError('checkout/checkout', 'text_payment_processing');
     }
 
     /** Sends the buyer to the page with a message in the error box of the page. */
