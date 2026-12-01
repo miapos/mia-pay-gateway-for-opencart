@@ -23,7 +23,8 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 - OpenCart versiunea 3.x
 - PHP 7.2 sau o versiune mai nouă
 - Certificat SSL instalat
-- Extensiile PHP: _curl_ și _json_ trebuie să fie activate
+- Extensiile PHP: _curl_, _json_ și _openssl_ trebuie să fie activate
+- MySQL sau MariaDB. Modulul blochează comanda cu `GET_LOCK` cât timp o modifică. O astfel de blocare ține doar pe un singur server de baze de date: într-un cluster Galera sau alt cluster cu mai multe noduri primare, trimiteți toate conexiunile magazinului la baza de date către un singur nod, altfel două cereri pentru aceeași comandă o pot modifica în același timp.
 
 ## Instalare
 
@@ -34,6 +35,12 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 5. Navigați la **Extensii > Extensii** și selectați tipul **Plăți**. Veți vedea **MIA POS Payment Gateway** în listă.
 6. Faceți clic pe **Instalare**.
 7. Faceți clic pe **Editați** pentru a configura setările necesare.
+
+## Actualizarea de la versiunea 1.0
+
+1. În **Extensii > Instalator**, încărcați noul **mia-pay-gateway.ocmod.zip**. El înlocuiește fișierele modulului și păstrează setările.
+2. Nu dezinstalați și nu reinstalați metoda de plată în **Extensii > Extensii**: dezinstalarea îi șterge setările, iar comenzile care așteaptă o plată MIA POS nu pot fi finalizate până nu le introduceți din nou.
+3. Comenzile achitate prin MIA POS înainte de actualizare au plata în istoricul comenzii, iar modulul o citește în continuare de acolo.
 
 ## Configurare
 
@@ -77,6 +84,13 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 - Pornirea unei plăți noi blochează comanda și o citește din nou: o comandă achitată sau închisă între timp își păstrează statusul și nu se pornește o plată nouă.
 - Refuzurile callback-urilor cu semnătură validă (comandă necunoscută, fără plată MIA POS, altă metodă de plată) și plățile care nu pot fi aplicate se scriu mereu în log ca erori, și cu logarea de depanare oprită.
 - Când o plată nu poate fi pornită, cumpărătorul vede un text fix de eroare; detaliile erorii API ajung doar în log.
+- Un callback de succes este decis sub blocarea comenzii, după comanda așa cum este în acel moment. Nota pentru personal cu plata care achită comanda se scrie în aceeași înregistrare din istoricul comenzii ca statusul de achitare, iar clientul este notificat după ea, astfel o a doua plată a aceleiași comenzi este recunoscută mereu, chiar și cât timp prima se aplică încă.
+- O plată confirmată pentru o comandă deja achitată fără o plată MIA POS în istoric (marcată achitată manual sau prin altă metodă de plată) primește și ea nota pentru personal și o eroare în log: o posibilă plată dublă.
+- Modulul citește înregistrările plăților doar din intrările de istoric pe care le scrie el însuși (note pentru personal, netrimise clientului), nu din alte comentarii.
+- Un callback repetat cu același rezultat eșuat, expirat sau în așteptare, sau o reîncărcare a paginii de eșec, nu adaugă a doua intrare în istoric și nu trimite clientului al doilea e-mail.
+- O plată poate fi pornită doar pentru o comandă plasată cu această metodă de plată. Când comanda este actualizată chiar în acel moment, cumpărătorul este rugat să încerce din nou peste un minut. Cumpărătorul vede doar textele modulului, niciodată detalii ale erorilor de bază de date sau de e-mail.
+- După o obținere eșuată a cheii publice MIA POS, cheia nu este cerută din nou timp de 60 de secunde.
+- Callback-urile pe care MIA POS le va retrimite (HTTP 503: API-ul nu poate fi accesat, plata nu este încă finalizată, semnătura nu poate fi verificată) și erorile de procesare se scriu în log ca erori, și cu logarea de depanare oprită.
 
 ## Suport
 

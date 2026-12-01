@@ -23,7 +23,8 @@ This plugin integrates MIA POS as a payment method in your OpenCart store. MIA P
 - OpenCart version 3.x
 - PHP 7.2 or higher
 - Installed SSL certificate
-- PHP extensions: _curl_ and _json_ must be enabled
+- PHP extensions: _curl_, _json_ and _openssl_ must be enabled
+- MySQL or MariaDB. The module locks an order with `GET_LOCK` while it changes it. Such a lock holds only on one database server: on a Galera or other multi-primary cluster, send all the shop's database connections to one node, or two requests for the same order can change it at the same time.
 
 ## Installation
 
@@ -34,6 +35,12 @@ This plugin integrates MIA POS as a payment method in your OpenCart store. MIA P
 5. Navigate to **Extensions > Extensions** and select the **Payments** type. You should see **MIA POS Payment Gateway** in the list.
 6. Click **Install**.
 7. Click **Edit** to configure the necessary settings.
+
+## Updating from version 1.0
+
+1. In **Extensions > Installer**, upload the new **mia-pay-gateway.ocmod.zip**. It replaces the module files and keeps the settings.
+2. Do not uninstall and reinstall the payment method in **Extensions > Extensions**: uninstalling deletes its settings, and orders waiting for a MIA POS payment cannot be completed until you enter them again.
+3. Orders paid by MIA POS before the update carry the paying payment in the order history, and the module still reads it there.
 
 ## Configuration
 
@@ -76,6 +83,13 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 - Starting a new payment locks the order and re-reads it: an order paid or closed meanwhile keeps its status, and no new payment is started.
 - Refusals of callbacks with a valid signature (unknown order, no MIA POS payment, another payment method) and payments that cannot be applied are always logged as errors, also with debug logging off.
 - The buyer sees a fixed error text when a payment cannot be started; the API error details go to the log only.
+- A successful callback is decided under the order lock, from the order as it is at that moment. The staff note with the paying payment is written in the same order history entry as the paid status, and the customer is notified after it, so a second payment of the same order is always recognised, also while the first one is still being applied.
+- A confirmed payment for an order that is already paid without a MIA POS payment in its history (marked paid by hand or by another payment method) also gets the staff note and an error in the log: a possible double payment.
+- The module reads its payment records only from the history entries it writes itself (staff notes not sent to the customer), not from other comments.
+- A repeated callback with the same failed, expired or pending result, or a reload of the fail page, adds no second history entry and sends the customer no second e-mail.
+- A payment can be started only for an order placed with this payment method. When the order is being updated at that moment, the buyer is asked to try again in a minute. The buyer sees only the module's own texts, never database or mail error details.
+- After a failed fetch of the MIA POS public key, the key is not fetched again for 60 seconds.
+- Callbacks that MIA POS will send again (HTTP 503: the API cannot be reached, the payment is not finished yet, the signature cannot be checked) and processing errors are logged as errors, also with debug logging off.
 
 ## Support
 
