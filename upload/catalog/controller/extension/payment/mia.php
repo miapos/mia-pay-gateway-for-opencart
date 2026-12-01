@@ -459,9 +459,9 @@ class ControllerExtensionPaymentMia extends Controller
      * and only by what the MIA POS API answers for the payment of that token: paid when the API shows a
      * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
      * order's current payment only. An API error, an answer without a known status or an answer for another
-     * order, terminal or amount change nothing. An API error shows the neutral "being processed" message, as
-     * the token has matched and the callback completes the order; the other answers show the verification
-     * error.
+     * order, terminal or amount change nothing. A token that does not match, an API error and a successful
+     * payment that did not complete the order show the neutral "being processed" message: a buyer who has paid
+     * does not pay again. The other answers show the verification error.
      */
     private function processRouteUrl($type)
     {
@@ -479,9 +479,8 @@ class ControllerExtensionPaymentMia extends Controller
                 $startedPayments = $this->getStartedPayments($orderId);
             } catch (Throwable $e) {
                 // The token cannot be checked, which only a database fault causes: nothing about the order is
-                // read, and the buyer, who may have paid, gets the neutral "being processed" message, as when
-                // the return fails later. Not the answer of a token that does not match: it asks the buyer to
-                // try again, and a second payment of the order could start. The callback completes the order.
+                // read, and the buyer, who may have paid, gets the neutral "being processed" message, the answer
+                // of a token that does not match. The callback completes the order.
                 $this->logSafely("{$type} URL: the token for order ID $orderId could not be checked: " . $this->logText($this->stripStatement($e->getMessage())));
                 $this->redirectWithError('checkout/checkout', 'text_payment_processing');
                 return;
@@ -495,7 +494,9 @@ class ControllerExtensionPaymentMia extends Controller
         }
         if ($payId === null) {
             $this->logIfDebug("{$type} URL: missing or wrong token for order ID $orderId", 'error');
-            $this->redirectWithError('checkout/checkout', 'error_invalid_session');
+            // The same answer whether the order exists or not. Not "invalid session, try again": a buyer who paid
+            // and returns with a link the order no longer matches would start a second payment.
+            $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
         $current = end($startedPayments);
