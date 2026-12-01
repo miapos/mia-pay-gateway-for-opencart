@@ -147,13 +147,27 @@ class ControllerExtensionPaymentMia extends Controller
                 throw new Exception($this->language->get('error_invalid_response'));
             }
 
-            // Save payment details in order history
-            $this->model_checkout_order->addOrderHistory(
-                $order_id,
-                $this->config->get('payment_mia_order_pending_status_id'),
-                sprintf("mia_payment_id: %s, redirect_salt: %s", $response['paymentId'], $salt),
-                false
-            );
+            // A callback of an earlier payment may have paid the order meanwhile: the order is read again under
+            // its lock, and the new payment is saved and the order set to pending only while it is still payable.
+            if (!$this->lockOrder($order_id)) {
+                throw new Exception($this->language->get('error_invalid_session'));
+            }
+            try {
+                $order_info = $this->model_checkout_order->getOrder($order_id);
+                if (!$order_info || !$this->isPayable($order_info)) {
+                    $this->logIfDebug("Order ID $order_id no longer waits for payment, new payment {$response['paymentId']} not used", 'error');
+                    throw new Exception($this->language->get('error_invalid_session'));
+                }
+                // Save payment details in order history
+                $this->model_checkout_order->addOrderHistory(
+                    $order_id,
+                    $this->config->get('payment_mia_order_pending_status_id'),
+                    sprintf("mia_payment_id: %s, redirect_salt: %s", $response['paymentId'], $salt),
+                    false
+                );
+            } finally {
+                $this->unlockOrder($order_id);
+            }
             $this->session->data['mia_order_id'] = $order_id;
 
             $this->logIfDebug("Payment initiated successfully for order ID: $order_id. Redirecting to: {$response['checkoutPage']}", 'info');
@@ -164,13 +178,23 @@ class ControllerExtensionPaymentMia extends Controller
             $error_message = $e->getMessage();
             $this->logIfDebug("Payment error for order ID: $order_id - $error_message", 'error');
 
-            // Add an informative comment to the order history
-            $this->model_checkout_order->addOrderHistory(
-                $order_id,
-                $order_info['order_status_id'], // Keep the current status unchanged
-                sprintf($this->language->get('text_payment_failed'), $error_message),
-                false
-            );
+            // Add an informative comment to the order history, under the order lock with the order read again,
+            // so a status another request has just set is kept
+            if ($this->lockOrder($order_id)) {
+                try {
+                    $current = $this->model_checkout_order->getOrder($order_id);
+                    if ($current) {
+                        $this->model_checkout_order->addOrderHistory(
+                            $order_id,
+                            $current['order_status_id'],
+                            sprintf($this->language->get('text_payment_failed'), $error_message),
+                            false
+                        );
+                    }
+                } finally {
+                    $this->unlockOrder($order_id);
+                }
+            }
 
             // Redirect to failure page with error message
             $this->session->data['error'] = $error_message;
