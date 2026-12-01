@@ -10,6 +10,8 @@ define('H_P_ATT', '22222222-2222-4222-8222-222222222222');
 define('H_P_OLD', '33333333-3333-4333-8333-333333333333');
 define('H_P_UNK', '44444444-4444-4444-8444-444444444444');
 define('H_P_NEW', '55555555-5555-4555-8555-555555555555');
+// A transaction id the buyer posted with the order: no MIA POS payment has it.
+define('H_P_PLANTED', '77777777-7777-4777-8777-777777777777');
 define('H_DATE', '2026-11-30T10:00:00');
 
 function h_keys($which = '')
@@ -130,7 +132,11 @@ function h_token($i)
  * changes the status and then fails (a mail that cannot be sent). 'debug': the plugin's debug log (default
  * on). 'method': CS-Cart, the order was placed with a second payment method of the same terminal, with
  * other_settings or same_settings for the API. 'guest': the buyer has no account. 'buyer_comments': order
- * history entries sent to the customer that another extension or the staff wrote (OpenCart).
+ * history entries sent to the customer that another extension or the staff wrote (OpenCart). 'stale_payer':
+ * OpenCart, a success note of this payment from a completion whose status change did not hold, before the
+ * 'paid_by' one. 'throw_before_status': the shop fails while it changes the order to the paid status, before
+ * anything is saved. 'params_unreadable': CS-Cart, the stored settings of the payment methods cannot be read
+ * without loading the method. 'sdk_missing': OpenCart, the module has no API settings.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
  * optional extras, see h_extras_ok()).
  */
@@ -143,9 +149,20 @@ function h_cases()
 
     $c = array();
     // The paying payment is recorded before (CS-Cart) or with (OpenCart) the status change.
-    $c['genuine_success'] = array($base, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC, 'marker_first' => true)));
+    $c['genuine_success'] = array($base, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC, 'marker_first' => true, 'method_loads' => 1)));
     $att = h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, 5);
-    $c['other_merchant_genuine_callback'] = array($base, $att, null, array(400, 'pending', array()));
+    // CS-Cart: the buyer can post payment_info[transaction_id] with the order at checkout and on a repeated
+    // payment (CS-Cart 4.x stores the posted payment_info with the order). The paying payment is recorded
+    // over it under the order lock before the order is marked paid.
+    $s = $base; $s['paid_by'] = H_P_PLANTED;
+    $c['buyer_posted_transaction_id_overwritten'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC, 'marker_first' => true)));
+    // CS-Cart: a terminal of no payment method of the shop loads no payment method.
+    $c['other_merchant_genuine_callback'] = array($base, $att, null, array(400, 'pending', array(), null, null, false, array('method_loads' => 0)));
+    // The bundled SDK decodes the signature in strict base64: a character outside the alphabet is not skipped.
+    $c['signature_with_junk_character'] = array($base, $vic, 'junk', array(400, 'pending', array()));
+    // CS-Cart: stored settings that cannot be read without loading the method are loaded and checked.
+    $s = $base; $s['params_unreadable'] = true;
+    $c['stored_settings_unreadable_method_loaded'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('method_loads' => 1)));
     $unk = h_result(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5);
     $c['own_terminal_payment_of_other_order'] = array($base, $unk, null, array('opencart' => array(400, 'pending', array()), 'cscart' => array(200, 'pending', array(H_P_UNK))));
     list($g, $f) = h_forgery('semicolon');
@@ -309,6 +326,12 @@ function h_cases()
     // The reverse: the current payment paid the order, which is shipped by now, and the earlier one pays too.
     $s = $two; $s['status'] = 'shipped'; $s['paid_by'] = H_P_VIC;
     $c['earlier_payment_success_order_shipped'] = array($s, $old, null, array(200, 'shipped', array(H_P_OLD), 'order already paid by payment ' . H_P_VIC . ', possible double payment', null, true));
+    // OpenCart keeps a success note of the earlier payment from a completion whose status change did not
+    // hold; the current payment paid the order after it. A retry of the earlier payment is a possible double
+    // payment, named after the payment that paid the order (CS-Cart keeps one record: the same outcome).
+    $s = $twoPaid; $s['paid_by'] = H_P_VIC; $s['stale_payer'] = H_P_OLD;
+    $c['earlier_payment_retry_after_stale_record'] = array($s, $old, null, array(200, 'paid', array(H_P_OLD),
+        'payment ' . H_P_OLD . ' received but not applied (order already paid by payment ' . H_P_VIC . ', possible double payment)', null, true, array('notes_count' => 1)));
     // 2. Every refusal before the signature is verified has the same answer (see h_presignature_cases()).
     $s = $base; $s['raw_body'] = 'not json';
     $c['invalid_json_refused'] = array($s, $vic, null, array(400, 'pending', array()));
@@ -424,6 +447,20 @@ function h_cases()
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['exception_after_status_change'] = array($s, $vic, null, array(500, 'paid', array(H_P_VIC), null, null, false,
         array('marker' => H_P_VIC, 'marker_first' => true, 'no_note' => true, 'log' => 'processing error', 'errlog' => 'processing error')));
+    // The shop fails while it sets the paid status, before anything is saved: the order still waits for
+    // payment and keeps the record of its paying payment it had (none), 500 so MIA POS retries.
+    $s = $base; $s['throw_before_status'] = true; $s['debug'] = false;
+    $c['exception_before_status_change'] = array($s, $vic, null, array(500, 'pending', array(H_P_VIC), null, null, true,
+        array('marker' => '', 'no_note' => true, 'log' => 'processing error')));
+    $s = $twoOk; $s['throw_before_status'] = true; $s['paid_by'] = H_P_VIC; $s['status'] = 'pending'; $s['debug'] = false;
+    $c['exception_before_status_change_keeps_old_record'] = array($s, $old, null, array(500, 'pending', array(H_P_OLD), null, null, true,
+        array('marker' => H_P_VIC, 'no_note' => true, 'log' => 'processing error')));
+    // OpenCart: a module without API settings fails every callback: logged whatever the log settings.
+    $s = $base; $s['sdk_missing'] = true; $s['debug'] = false;
+    $c['sdk_not_configured_logged_debug_off'] = array($s, $vic, null, array(
+        'opencart' => array(500, 'pending', array(), null, null, true, array('log' => 'SDK is not configured')),
+        'cscart' => array(200, 'paid', array(H_P_VIC)),
+    ));
     $s = $twoOk; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['exception_after_status_change_earlier_payment'] = array($s, $old, null, array(500, 'paid', array(H_P_OLD), null, null, false,
         array('marker' => H_P_OLD, 'marker_first' => true, 'no_note' => true, 'log' => 'processing error', 'errlog' => 'processing error')));
@@ -444,11 +481,17 @@ function h_cases()
     $c['presignature_refusal_debug_off_not_logged'] = array($s, $vic, $exp, array(400, 'pending', array(), null, null, true,
         array('no_log' => array('callback received', 'invalid signature'))));
     // CS-Cart: the order was placed with a second payment method of the same terminal: the API is asked
-    // with that method's settings; other settings than the first method's are a configuration error.
+    // with that method's settings; other settings than the first method's are a configuration error. MIA POS
+    // retries the 500 for a day only: a successful payment also gets a staff note on the order.
     $s = $base; $s['method'] = 'other_settings'; $s['debug'] = false;
     $c['order_method_with_other_api_settings'] = array($s, $vic, null, array(
-        'cscart' => array(500, 'pending', array(), null, null, true, array('errlog' => 'different API settings')),
+        'cscart' => array(500, 'pending', array(), 'payment ' . H_P_VIC . ' received but not applied (API settings of the payment methods differ)', null, true,
+            array('errlog' => 'different API settings', 'notes_count' => 1)),
         'opencart' => array(200, 'paid', array(H_P_VIC)),
+    ));
+    $c['order_method_with_other_api_settings_expired'] = array($s, $exp, null, array(
+        'cscart' => array(500, 'pending', array(), null, null, true, array('errlog' => 'different API settings', 'no_note' => true)),
+        'opencart' => array(200, 'failed', array()),
     ));
     $s = $base; $s['method'] = 'same_settings';
     $c['order_method_with_same_api_settings'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC)));
@@ -651,13 +694,16 @@ function h_pay_cases()
     // add-on only for the orders of its own payment methods).
     $s = $base; $s['mia_order'] = false;
     $c['p_order_of_other_method_gets_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_invalid_session')), 'cscart' => array('pending', 1)));
-    // OpenCart: a database error, or a PHP error, while the payment starts: the buyer and the order
-    // history get the module's text only, the detail goes to the log.
+    // A database exception (its text holds the SQL query), or a PHP TypeError, while the payment starts under
+    // the order lock: the buyer (and the OpenCart order history) get one fixed text of the module, the detail
+    // goes to the log, and the order lock is released. CS-Cart: the exception comes from saving the payment,
+    // the TypeError from the status change after it; OpenCart: both from the first order history entry.
     foreach (array('exception', 'error') as $kind) {
         $s = $base; $s['create'] = 'ok'; $s['db_error'] = $kind; $s['debug'] = false;
+        $x = array('no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'HARNESS_SQL_DETAIL', 'shown' => 'error_payment_start', 'released' => true);
         $c['p_database_' . $kind . '_text_not_shown'] = array($s, array(
-            'opencart' => array('pending', 1, array('recorded' => false, 'no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'HARNESS_SQL_DETAIL', 'shown' => 'error_payment_start')),
-            'cscart' => array('pending', 1, array('recorded' => true)),
+            'opencart' => array('pending', 1, $x + array('recorded' => false)),
+            'cscart' => array('pending', 1, $x + array('recorded' => $kind === 'error', 'errlog' => 'HARNESS_SQL_DETAIL')),
         ));
     }
     // CS-Cart: starting the payment does not rebuild the order from a cart, for a guest neither.
@@ -692,6 +738,7 @@ function h_presignature_cases()
         'log_of_long_body_with_control_chars', 'missing_currency_signed', 'empty_currency_signed', 'null_amount_signed',
         'key_young_not_refetched', 'bad_signature_refetches_once', 'bad_signature_young_key_no_fetch',
         'unverified_value_not_logged', 'unsigned_field_name_not_logged', 'invalid_json_refused', 'bad_structure_refused',
+        'signature_with_junk_character',
     );
 }
 
@@ -720,6 +767,11 @@ function h_case($name)
     list($state, $body, $signedFrom) = $cases[$name];
     if (isset($state['raw_body'])) {
         return array($state, $state['raw_body']);
+    }
+    if ($signedFrom === 'junk') {
+        // The genuine signature with a character outside the base64 alphabet inserted.
+        $sig = h_sign($body);
+        return array($state, json_encode(array('result' => $body, 'signature' => substr($sig, 0, 10) . '*' . substr($sig, 10))));
     }
     $sig = $signedFrom === 'array' ? array(h_sign($body)) : h_sign($signedFrom === null ? $body : $signedFrom);
     return array($state, json_encode(array('result' => $body, 'signature' => $sig)));

@@ -69,8 +69,10 @@ function h_customer_notes_clean($r)
  * recorded as the one that paid the order; marker_first: it was recorded before (CS-Cart) or with (OpenCart)
  * the change to the paid status. new_rows: OpenCart order history entries added. recorded: the new payment
  * is saved; no_changes: no status change; no_text: text nothing the buyer or the order history shows may
- * hold; shown: text the buyer is shown; locks: order lock attempts; rebuilds: the order rebuilt from a cart
- * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart).
+ * hold; shown: text the buyer is shown; locks: order lock attempts; released: the order lock was taken and
+ * every lock taken was released; rebuilds: the order rebuilt from a cart
+ * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart); method_loads: payment methods loaded
+ * (CS-Cart).
  */
 function h_extras_ok($r, $x, $plugin)
 {
@@ -145,11 +147,17 @@ function h_extras_ok($r, $x, $plugin)
     if (isset($x['locks']) && (int)$r['locks'] !== $x['locks']) {
         $bad[] = 'order lock attempts=' . $r['locks'];
     }
+    if (!empty($x['released']) && ((int)$r['locks'] < 1 || (int)$r['held'] !== 0)) {
+        $bad[] = 'order lock attempts=' . $r['locks'] . ', still held=' . $r['held'];
+    }
     if (isset($x['rebuilds']) && (int)$r['rebuilds'] !== $x['rebuilds']) {
         $bad[] = 'order rebuilt from a cart ' . $r['rebuilds'] . ' times';
     }
     if (isset($x['cart_users']) && $r['cart_users'] !== $x['cart_users']) {
         $bad[] = 'carts read for ' . json_encode($r['cart_users']);
+    }
+    if (isset($x['method_loads']) && $plugin === 'cscart' && (int)$r['method_loads'] !== $x['method_loads']) {
+        $bad[] = 'payment methods loaded=' . $r['method_loads'];
     }
     if (!empty($x['generic_400']) && trim($r['body']) !== 'Invalid callback') {
         $bad[] = 'body ' . json_encode(trim($r['body']));

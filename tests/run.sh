@@ -32,7 +32,17 @@ php "$here/run_plugin.php" "$plugin" "$tree" || rc=1
 php "$here/sign_test.php" "$plugin" "$tree" || rc=1
 php -S 127.0.0.1:8099 "$here/fake_server.php" >/dev/null 2>&1 &
 srv=$!
-sleep 1
+# Waits for the fake API to accept connections, at most 5 seconds.
+php -r '$end = microtime(true) + 5;
+do {
+    $s = @fsockopen("127.0.0.1", 8099, $errno, $errstr, 0.2);
+    if ($s) {
+        fclose($s);
+        exit(0);
+    }
+    usleep(100000);
+} while (microtime(true) < $end);
+exit(1);' || { echo "the fake API on 127.0.0.1:8099 did not start" >&2; rc=1; }
 php "$here/net_test.php" "$sdk" || rc=1
 if [ $rc -eq 0 ]; then echo "ALL PASSED ($plugin, PHP $(php -r 'echo PHP_VERSION;'))"; else echo "FAILED ($plugin)"; fi
 exit $rc

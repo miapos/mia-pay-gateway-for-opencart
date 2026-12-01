@@ -49,6 +49,10 @@ if (isset($state['junk_history'])) {
 foreach (isset($state['buyer_comments']) ? $state['buyer_comments'] : array() as $comment) {
     $history[] = array('id' => ++$hid, 'comment' => $comment, 'status' => 1, 'notify' => true, 'preset' => true);
 }
+if (isset($state['stale_payer'])) {
+    // A success note of a completion whose status change did not hold: the order stayed waiting for payment.
+    $history[] = array('id' => ++$hid, 'comment' => h_success_note($state['stale_payer']), 'status' => 1, 'notify' => false, 'preset' => true);
+}
 if (isset($state['paid_by'])) {
     // Versions before 1.0.1 sent the customer the success entry with the raw API answer.
     $legacy = !empty($state['paid_note_legacy']);
@@ -68,6 +72,8 @@ $GLOBALS['H'] = array(
     'api' => $state['api'],
     'fail_update' => $state['fail_update'],
     'throw_after_status' => !empty($state['throw_after_status']),
+    'throw_before_status' => !empty($state['throw_before_status']),
+    'sdk_missing' => !empty($state['sdk_missing']),
     'db_error' => isset($state['db_error']) ? $state['db_error'] : null,
     'key_down' => !empty($state['key_down']),
     'lock' => isset($state['lock']) ? $state['lock'] : 'ok',
@@ -77,6 +83,7 @@ $GLOBALS['H'] = array(
     'notes' => array(),
     'redirect' => null,
     'locks' => 0,
+    'held' => 0,
     'log' => array(),
     'create_calls' => 0,
     'key_calls' => 0,
@@ -155,7 +162,7 @@ class H_Config
     {
         $this->v = array(
             'payment_mia_base_url' => 'https://ecomm.invalid', 'payment_mia_merchant_id' => 'm1',
-            'payment_mia_secret_key' => 's1', 'payment_mia_terminal_id' => H_T_VIC,
+            'payment_mia_secret_key' => $GLOBALS['H']['sdk_missing'] ? '' : 's1', 'payment_mia_terminal_id' => H_T_VIC,
             'payment_mia_order_pending_status_id' => '1', 'payment_mia_order_success_status_id' => '2',
             'payment_mia_order_fail_status_id' => '10', 'payment_mia_debug' => $GLOBALS['H']['debug'] ? '1' : '0',
             // The shop's processing and complete statuses (OpenCart keeps them as lists of ids).
@@ -203,7 +210,12 @@ class H_OrderModel
             $kind = $H['db_error'];
             $H['db_error'] = null;
             $message = "HARNESS_SQL_DETAIL Duplicate entry for key 'PRIMARY' in INSERT INTO oc_order_history";
-            throw $kind === 'error' ? new Error($message) : new Exception($message);
+            throw $kind === 'error' ? new TypeError($message) : new Exception($message);
+        }
+        if ($H['throw_before_status'] && (string)$status === '2') {
+            // The shop fails before anything is saved (an extension's event, for one).
+            $H['throw_before_status'] = false;
+            throw new Exception('HARNESS: an event failed before the status change');
         }
         $changed = (string)$status !== (string)$H['status'];
         $H['history'][] = array('id' => count($H['history']) + 1, 'comment' => $comment, 'status' => $status, 'notify' => (bool)$notify,
@@ -297,6 +309,7 @@ class H_DB
         }
         if (strpos($sql, 'GET_LOCK') !== false) {
             list($locked, $paidMeanwhile) = h_lock_attempt($GLOBALS['H']);
+            $GLOBALS['H']['held'] += $locked;
             if ($paidMeanwhile) {
                 // Another request completed the order while this one waited for the lock; a payment that paid
                 // it leaves its success note, as the module writes it.
@@ -310,6 +323,7 @@ class H_DB
             return $this->result(array(array('locked' => $locked)));
         }
         if (strpos($sql, 'RELEASE_LOCK') !== false) {
+            $GLOBALS['H']['held']--;
             return $this->result(array(array('released' => 1)));
         }
         if (!preg_match("/order_id = '(\\d+)'/", $sql, $m) || (int)$m[1] !== 5) {
@@ -404,6 +418,7 @@ function h_finish()
         'create_calls' => $H['create_calls'],
         'key_calls' => $H['key_calls'],
         'locks' => $H['locks'],
+        'held' => $H['held'],
         'lock_names' => $H['lock_names'],
         'staff_notes' => implode("\n", $staff),
         'customer_notes' => $customer,

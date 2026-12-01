@@ -1,6 +1,6 @@
 # Tests
 
-Tests of the OpenCart module. They are not part of the module and are not in `mia-pay-gateway.ocmod.zip`.
+Tests of the OpenCart module. They are not part of the module: they are not in `mia-pay-gateway.ocmod.zip`, and `.gitattributes` leaves `tests/` out of archives made with `git archive`.
 
 - `run_plugin.php` runs every callback, buyer's return and payment start scenario of `common.php` through the catalog controller `upload/catalog/controller/extension/payment/mia.php`, each in its own PHP process, with stubbed OpenCart registry, order model and database (`opencart_case.php`) and a stubbed MIA POS API client (`stubs/`), and compares the outcome with the expected one.
 - `sign_test.php` checks that the string the module verifies the signature over is the string MIA POS signs.
