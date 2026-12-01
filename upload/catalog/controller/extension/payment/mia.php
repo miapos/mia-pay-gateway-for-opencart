@@ -476,9 +476,13 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $startedPayments = $this->getStartedPayments($orderId);
             } catch (Throwable $e) {
-                // The token cannot be checked: nothing about the order is read, the buyer gets the answer of a
-                // token that does not match.
+                // The token cannot be checked, which only a database fault causes: nothing about the order is
+                // read, and the buyer, who may have paid, gets the neutral "being processed" message, as when
+                // the return fails later. Not the answer of a token that does not match: it asks the buyer to
+                // try again, and a second payment of the order could start. The callback completes the order.
                 $this->logSafely("{$type} URL: the token for order ID $orderId could not be checked: " . $this->logText($this->stripStatement($e->getMessage())));
+                $this->redirectWithError('checkout/checkout', 'text_payment_processing');
+                return;
             }
         }
         $payId = null;
