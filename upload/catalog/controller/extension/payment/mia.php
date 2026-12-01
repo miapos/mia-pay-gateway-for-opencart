@@ -139,8 +139,14 @@ class ControllerExtensionPaymentMia extends Controller
                 JSON_PRETTY_PRINT
             ), 'info');
 
-            // Create payment via SDK
-            $response = $sdk->createPayment($payment_data);
+            // Create payment via SDK. Its error text can hold the API URL or answer: it goes to the log only, the
+            // buyer and the order history get a fixed text.
+            try {
+                $response = $sdk->createPayment($payment_data);
+            } catch (Exception $e) {
+                $this->logIfDebug("Payment for order ID $order_id could not be created: " . $this->logText($e->getMessage()), 'error');
+                throw new Exception($this->language->get('error_invalid_response'));
+            }
             $this->logIfDebug("MIA POS response: " . json_encode($response, JSON_PRETTY_PRINT), 'info');
 
             if (!isset($response['paymentId']) || !isset($response['checkoutPage'])) {
