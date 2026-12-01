@@ -684,17 +684,21 @@ function h_exception_answer_cases()
         'r_database_exception_text_not_shown', 'r_database_plain_text_not_shown', 'r_database_error_text_not_shown');
 }
 
-/** Returns whose payment the API shows as successful but that do not complete the order (see h_redirect_cases()). */
+/**
+ * Returns whose payment the API shows as successful and matching the order, but that do not complete it (see
+ * h_redirect_cases()); a payment that does not match the order gets the verification error instead.
+ */
 function h_unapplied_success_cases()
 {
-    return array('r_api_other_amount', 'r_api_other_terminal', 'r_api_other_order', 'r_order_update_fails_neutral_notice', 'r_order_closed_meanwhile_neutral_notice');
+    return array('r_order_update_fails_neutral_notice', 'r_order_closed_meanwhile_neutral_notice');
 }
 
 /**
  * Every return above that does not complete the order gets one answer across the lists: the token does not
- * match or cannot be read, an error stops the return, or a successful payment is not applied. OpenCart reads
- * its texts from files: a database outage gets the same answer too. CS-Cart reads them from the database: an
- * outage gets the English text, so h_outage_answer_cases() stays a list of its own there.
+ * match or cannot be read, an error stops the return, or a successful payment that matches the order is not
+ * applied. OpenCart reads its texts from files: a database outage gets the same answer too. CS-Cart reads them
+ * from the database: an outage gets the English text, so h_outage_answer_cases() stays a list of its own
+ * there.
  */
 function h_all_neutral_answer_cases($plugin)
 {
@@ -756,17 +760,26 @@ function h_redirect_cases()
     $c['r_api_expired_order_cancelled'] = array($s, array('cancelled', array(), 'checkout', 'error_payment_verification'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['r_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
-    // The API shows the payment as successful, but it does not complete the order (it is for another amount,
-    // terminal or order, the status cannot be changed, or the order was closed meanwhile): the buyer has paid,
-    // so not an error but the neutral "being processed" message (h_unapplied_success_cases()); the order is
-    // not changed.
-    $unapplied = array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true);
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
-    $c['r_api_other_amount'] = array($s, $unapplied);
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_ATT, 5));
-    $c['r_api_other_terminal'] = array($s, $unapplied);
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 6));
-    $c['r_api_other_order'] = array($s, $unapplied);
+    // The API shows the payment as successful for another amount, terminal or order: the callback refuses it
+    // too, so the order does not complete by itself. The verification error, the order not changed, and with
+    // debug off a line for the shop that names the payment, the order and the field that differs (CS-Cart: in
+    // its PHP error log too); not the payer's data.
+    $mismatch = 'URL: payment ' . H_P_VIC . ' of order ID 5 is successful in MIA POS but does not match the order (differing: ';
+    // Case name => (amount, terminal, order) of the API answer, and the field that differs.
+    $others = array(
+        'amount' => array(1.00, H_T_VIC, 5, 'amount'),
+        'terminal' => array(150.75, H_T_ATT, 5, 'terminalId'),
+        'order' => array(150.75, H_T_VIC, 6, 'orderId'),
+    );
+    foreach ($others as $kind => $a) {
+        $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', $a[0], $a[1], $a[2]) + array('payerName' => H_PAYER));
+        $line = $mismatch . $a[3] . '), order not changed; the shop must check the payment';
+        $c['r_api_other_' . $kind] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+            array('log' => $line, 'errlog' => $line, 'nowhere' => H_PAYER)));
+    }
+    // The API shows the payment as successful, but the order is not completed otherwise (the status cannot be
+    // changed, or the order was closed meanwhile): the buyer has paid, so not an error but the neutral "being
+    // processed" message (h_unapplied_success_cases()); the order is not changed.
     // The status cannot be changed (an event handler of the shop blocks it, for one; the change is tried, the
     // order stays pending): the line that says so is written whatever the log settings. CS-Cart: the paying
     // payment recorded before is put back.
