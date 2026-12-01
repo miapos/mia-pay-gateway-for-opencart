@@ -12,10 +12,16 @@ define('H_P_UNK', '44444444-4444-4444-8444-444444444444');
 define('H_P_NEW', '55555555-5555-4555-8555-555555555555');
 // A transaction id the buyer posted with the order: no MIA POS payment has it.
 define('H_P_PLANTED', '77777777-7777-4777-8777-777777777777');
+// A payment id with a word the plugins cut exception texts at: a log line that names it keeps its tail.
+define('H_P_WORD', 'harness-update-6666');
 define('H_DATE', '2026-11-30T10:00:00');
+// Data of the payer the MIA POS API may send with a payment: no error log may hold it.
+define('H_PAYER', 'HARNESS_PAYER_NAME');
 // A buyer's e-mail and a return token in the statement of a database error: no log may hold them.
 define('H_SQL_EMAIL', 'harness.buyer@example.invalid');
 define('H_SQL_TOKEN', 'HARNESSTOKEN5f1c2e9a7b3d4c6e8f0a');
+// A mail error that names the buyer's address: no log may hold it either.
+define('H_MAIL_ERROR', 'RCPT TO not accepted from <' . H_SQL_EMAIL . '>');
 
 /**
  * The statement of a database error, with the buyer's data and the return token in it: an UPDATE, or ($set) a
@@ -158,7 +164,9 @@ function h_token($i)
  * 'paid_by': the payment recorded as the one that paid the order before the scenario starts; a paid order
  * without it was marked paid by hand, by another payment method or before the plugin recorded its payer.
  * 'mia_order': false when order 5 was placed with another payment method. 'throw_after_status': the shop
- * changes the status and then fails (a mail that cannot be sent). 'debug': the plugin's debug log (default
+ * changes the status and then fails (a mail that cannot be sent). 'mail_error': the same with this text, when
+ * the customer is notified of the paid status (CS-Cart: the status change; OpenCart: the second order history
+ * entry, the one sent to the customer). 'debug': the plugin's debug log (default
  * on). 'method': CS-Cart, the order was placed with a second payment method of the same terminal, with
  * other_settings or same_settings for the API. 'guest': the buyer has no account. 'buyer_comments': order
  * history entries sent to the customer that another extension or the staff wrote (OpenCart). 'stale_payer':
@@ -454,6 +462,25 @@ function h_cases()
     $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
     $c['amount_mismatch_logged_debug_off'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true,
         array('log' => 'amount or currency differ', 'errlog' => 'amount or currency differ')));
+    // Of the API answer, the error log keeps the identifiers and the fields compared with the order only, not
+    // the data of the payer the API may send.
+    $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5) + array('payerName' => H_PAYER, 'payerIban' => H_PAYER . '_IBAN'));
+    $c['api_answer_logged_without_payer'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true,
+        array('log' => array('API answer: {"paymentId":"' . H_P_VIC . '","orderId":"5","status":"SUCCESS","amount":', '"currency":"MDL","terminalId":"' . H_T_VIC . '"}'),
+            'errlog' => '"currency":"MDL","terminalId":"' . H_T_VIC . '"}', 'nowhere' => H_PAYER)));
+    // The same for a payment of this shop's terminal for another order (CS-Cart asks the API about it).
+    $s = $base; $s['debug'] = false; $s['api'] = array(H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 6) + array('payerName' => H_PAYER));
+    $c['other_order_api_answer_logged_without_payer'] = array($s, h_result(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
+        'opencart' => array(400, 'pending', array(), null, null, true, array('nowhere' => H_PAYER)),
+        'cscart' => array(200, 'pending', array(H_P_UNK), null, null, true, array('log' => 'API answer: {"paymentId":"' . H_P_UNK . '","orderId":"6","status":"SUCCESS"',
+            'errlog' => '"currency":"MDL","terminalId":"' . H_T_VIC . '"}', 'nowhere' => H_PAYER)),
+    ));
+    // A log line whose own text holds a word exception texts are cut at (here in the payment id) keeps its
+    // tail, the order ID with it: only exception texts are cut at such words.
+    $s = $base; $s['debug'] = false; $s['payments'] = array(H_P_WORD); $s['api'] = array(H_P_WORD => h_api(H_P_WORD, 'SUCCESS', 1.00, H_T_VIC, 5));
+    $c['log_line_with_sql_word_keeps_order_id'] = array($s, h_result(H_P_WORD, 'SUCCESS', 150.75, H_T_VIC, 5), null, array(200, 'pending', array(H_P_WORD),
+        'received but not applied (terminal, order, amount or currency differ)', null, true,
+        array('log' => 'payment ' . H_P_WORD . ' is not confirmed by MIA POS as a successful payment of order ID 5', 'errlog' => 'payment ' . H_P_WORD . ' is not confirmed')));
     $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'FAILED', 150.75, H_T_VIC, 5));
     $c['api_failed_logged_debug_off'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), null, null, true,
         array('no_note' => true, 'log' => 'as FAILED', 'errlog' => 'as FAILED')));
@@ -491,6 +518,11 @@ function h_cases()
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['exception_after_status_change'] = array($s, $vic, null, array(500, 'paid', array(H_P_VIC), null, null, false,
         array('marker' => H_P_VIC, 'marker_first' => true, 'no_note' => true, 'log' => 'processing error', 'errlog' => 'processing error')));
+    // The same with a mail error that names the buyer's address: the address reaches no log (checked for
+    // every case), the rest of the error text does.
+    $s = $base; $s['mail_error'] = H_MAIL_ERROR; $s['debug'] = false;
+    $c['mail_error_address_not_logged'] = array($s, $vic, null, array(500, 'paid', array(H_P_VIC), null, null, false,
+        array('marker' => H_P_VIC, 'no_note' => true, 'log' => 'MIA POS will retry: RCPT TO not accepted from <[e-mail]>')));
     // The shop fails while it sets the paid status, before anything is saved: the order still waits for
     // payment and keeps the record of its paying payment it had (none), 500 so MIA POS retries.
     $s = $base; $s['throw_before_status'] = true; $s['debug'] = false;
@@ -605,24 +637,23 @@ function h_cases()
 /** Return cases that must look the same to the buyer: nothing tells whether the order exists. */
 function h_neutral_redirect_cases($plugin)
 {
-    $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer', 'r_token_read_fails');
-    // CS-Cart keeps the token of the latest payment only: the return from an earlier payment is one of them.
-    return $plugin === 'cscart' ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success')) : $same;
+    $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer');
+    // CS-Cart answers a token that does not match with "being processed", also a token that cannot be read
+    // (OpenCart: see r_token_read_fails), and keeps the token of the latest payment only: the return from an
+    // earlier payment is one of them.
+    return $plugin === 'cscart'
+        ? array_merge($same, array('r_token_read_fails', 'r_earlier_payment_expired', 'r_earlier_payment_success'))
+        : $same;
 }
 
 /**
- * A return stopped by a database outage after its token matched, against the answer of a token that does not
- * match, given by a token that cannot be checked during the same outage (so the texts come from the same
- * fallback): [that case, the outage cases, the fields of the answer that must be identical]. CS-Cart: the
- * whole answer. OpenCart answers a token that does not match with "invalid session, please try again", which
- * could send a buyer who has paid to pay again: its outage answer is the "being processed" message (each case
- * checks it) on the same page, so the message key is left out of the comparison.
+ * Returns stopped by a database outage, at the token read or at the order read after the token matched: the
+ * buyer, who may have paid, gets one answer, the neutral "being processed" message, whole and identical (on
+ * CS-Cart the English text, as its texts are read from the database).
  */
-function h_outage_answer_check($plugin)
+function h_outage_answer_cases()
 {
-    $fields = array('code', 'body', 'page', 'notify', 'notify_types', 'lang_params', 'error_key', 'redirect_url');
-    return array('r_database_down_at_token_debug_on', array('r_database_down_redirect_with_notice', 'r_database_persistent_redirect_with_notice'),
-        $plugin === 'cscart' ? $fields : array_values(array_diff($fields, array('error_key'))));
+    return array('r_database_down_at_token_debug_on', 'r_database_down_redirect_with_notice', 'r_database_persistent_redirect_with_notice');
 }
 
 /**
@@ -724,22 +755,23 @@ function h_redirect_cases()
             'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, $x + array('new_rows' => 0)),
         ));
     }
-    // The token cannot be read (the database fails): the answer of a token that does not match, nothing about
-    // the order is read.
+    // The token cannot be read (the database fails): nothing about the order is read, and the buyer, who may
+    // have paid, gets the neutral "being processed" message (CS-Cart: the answer of a token that does not
+    // match; OpenCart answers that with "invalid session", which asks the buyer to try again).
     $s = $base; $s['db_error'] = 'token_read'; $s['debug'] = false;
     $x = array('no_text' => 'HARNESS_SQL_DETAIL');
     $c['r_token_read_fails'] = array($s, array(
         'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', true,
             $x + array('log' => 'could not be checked: HARNESS_SQL_DETAIL Too many connections (1040) (SQL statement not logged)')),
-        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true,
+        'opencart' => array('pending', array(), 'checkout', 'text_payment_processing', true,
             $x + array('locks' => 0, 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL Too many connections Error No: 1040 (SQL statement not logged)')),
     ));
     // The database goes down while the return completes the order, after the order lock is taken, and stays
     // down (db_error down and persistent): the order cannot be read again, so the buyer is sent to the checkout
-    // with the neutral "being processed" message, as for a token that does not match (no error: a buyer who
-    // has paid may pay again; see h_outage_answer_check()), nothing shows or logs the statement, no lock is left
-    // held, and the order is left to the callback. CS-Cart reads its texts and writes its log through the
-    // database as well: the buyer gets the English text, the entries go to the PHP error log.
+    // with the neutral "being processed" message (no error: a buyer who has paid may pay again; see
+    // h_outage_answer_cases()), nothing shows or logs the statement, no lock is left held, and the order is
+    // left to the callback. CS-Cart reads its texts and writes its log through the database as well: the buyer
+    // gets the English text, the entries go to the PHP error log.
     foreach (array('down', 'persistent') as $kind) {
         $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
         $x = array('no_text' => 'HARNESS', 'released' => true, 'marker' => '');
@@ -750,21 +782,27 @@ function h_redirect_cases()
                 'redirect_url' => 'checkout/checkout', 'new_rows' => 0, 'log' => 'the return for order ID 5 failed, order left to the callback: Error: HARNESS_SQL_DETAIL')),
         ));
     }
-    // The database is down when the buyer returns (from the token read on), with debug logging on: the answer
-    // of a token that cannot be checked, nothing about the order is read. CS-Cart: the English text, and the
-    // debug entry on the token, which its log cannot take, goes to the PHP error log as a log failure.
+    // The database is down when the buyer returns (from the token read on), with debug logging on: the token
+    // cannot be checked, nothing about the order is read, and the buyer gets the neutral "being processed"
+    // message, as when the order cannot be read. CS-Cart: the English text, and the debug entry on the token,
+    // which its log cannot take, goes to the PHP error log as a log failure.
     $s = $base; $s['db_error'] = 'down_at_token'; $s['debug'] = true;
     $x = array('no_text' => 'HARNESS', 'locks' => 0);
     $c['r_database_down_at_token_debug_on'] = array($s, array(
         'cscart' => array('pending', array(), 'checkout', 'Your payment is being processed. The order status will be updated shortly.', true, $x + array(
             'redirect_url' => 'checkout.checkout', 'php_errlog' => 'could not be checked: HARNESS_SQL_DETAIL')),
-        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true, $x + array(
+        'opencart' => array('pending', array(), 'checkout', 'text_payment_processing', true, $x + array(
             'redirect_url' => 'checkout/checkout', 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL')),
     ));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['r_error_after_status_change_success_page'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('no_text' => 'HARNESS',
         'log' => 'the order mail could not be sent', 'released' => true, 'marker' => H_P_VIC)));
+    // The same with a mail error that names the buyer's address: the address reaches no log (checked for every
+    // case), the rest of the error text does.
+    $s = $base; $s['mail_error'] = H_MAIL_ERROR; $s['debug'] = false;
+    $c['r_mail_error_address_not_logged'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('no_text' => 'RCPT',
+        'log' => 'order left to the callback: RCPT TO not accepted from <[e-mail]>', 'released' => true, 'marker' => H_P_VIC)));
     // The log fails for every entry, and the return fails: the buyer still gets the neutral message only, and
     // the entry goes to the PHP error log. CS-Cart fails at its first entry already, before the API is asked.
     $s = $base; $s['db_error'] = 'error'; $s['log_fails'] = true; $s['debug'] = false;

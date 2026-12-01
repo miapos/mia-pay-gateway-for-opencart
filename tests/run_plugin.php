@@ -64,10 +64,11 @@ function h_customer_notes_clean($r)
 /**
  * The checks an expectation adds (its extras), each optional: [ok, description of what failed].
  * key_calls, cache, key_failed: public key fetches, the key cached afterwards, a failed fetch recorded.
- * log / no_log: text a log line must hold / that no log line may hold (one text or a list). errlog: text the
- * PHP error log must hold (CS-Cart, written whatever its log settings). php_errlog: text the PHP error log
- * must hold, both modules (where a log entry goes when the shop's log fails). log_line_break_mark: a value with a
- * line break before this mark did not start an entry of its own in the file log (CS-Cart: the PHP error
+ * log / no_log: text a log line must hold / that no log line may hold (one text or a list each). nowhere:
+ * text no log (the PHP error log too), nothing the buyer is shown and no order history entry may hold.
+ * errlog: text the PHP error log must hold (CS-Cart, written whatever its log settings). php_errlog: text the
+ * PHP error log must hold, both modules (where a log entry goes when the shop's log fails).
+ * log_line_break_mark: a value with a line break before this mark did not start an entry of its own in the file log (CS-Cart: the PHP error
  * log, OpenCart: its log). note, no_note, notes_count: the staff notes on the order. marker: the payment
  * recorded as the one that paid the order; marker_first: it was recorded before (CS-Cart) or with (OpenCart)
  * the change to the paid status. new_rows: OpenCart order history entries added. recorded: the new payment
@@ -76,7 +77,7 @@ function h_customer_notes_clean($r)
  * released: the order lock was taken and no lock is left held; rebuilds: the order rebuilt from a cart
  * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart); method_loads: payment methods loaded
  * (CS-Cart). Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
- * statement of a database error (the buyer's e-mail and the token in it).
+ * statement of a database error (the buyer's e-mail and the token in it) or the buyer's e-mail from a mail error.
  */
 function h_extras_ok($r, $x, $plugin)
 {
@@ -95,8 +96,10 @@ function h_extras_ok($r, $x, $plugin)
             $bad[] = 'log contains ' . $text;
         }
     }
-    if (isset($x['log']) && strpos($logs, $x['log']) === false) {
-        $bad[] = 'log lacks ' . $x['log'];
+    foreach (isset($x['log']) ? (array)$x['log'] : array() as $text) {
+        if (strpos($logs, $text) === false) {
+            $bad[] = 'log lacks ' . $text;
+        }
     }
     if (!empty($x['no_note']) && strpos($staff, 'received but not applied') !== false) {
         $bad[] = 'unexpected staff note';
@@ -155,6 +158,9 @@ function h_extras_ok($r, $x, $plugin)
         $bad[] = 'buyer sent to ' . var_export($r['redirect_url'], true);
     }
     $everything = $logs . $r['errlog'] . $shown . $staff . json_encode($r['customer_notes']);
+    if (isset($x['nowhere']) && strpos($everything, $x['nowhere']) !== false) {
+        $bad[] = 'a log, the buyer or the order history gets ' . $x['nowhere'];
+    }
     foreach (array(H_SQL_EMAIL, H_SQL_TOKEN) as $statementValue) {
         if (strpos($everything, $statementValue) !== false) {
             $bad[] = 'a log or the buyer gets the statement of a database error (' . $statementValue . ')';
@@ -227,7 +233,6 @@ foreach (array_keys(h_cases()) as $name) {
 
 $neutral = array();
 $outage = array();
-list($outageRef, $outageCases, $outageFields) = h_outage_answer_check($plugin);
 foreach (array_keys(h_redirect_cases()) as $name) {
     $e = h_redirect_expect($name, $plugin);
     if ($e === null) {
@@ -254,20 +259,21 @@ foreach (array_keys(h_redirect_cases()) as $name) {
         && $xOk;
     h_report($ok, $name, $got, sprintf('(expected %s api=[%s] page=%s msg=%s) changes=%s type_ok=%s %s %s %s', $e[0], h_ids($e[1]), $e[2], var_export($e[3], true),
         json_encode($r['status_changes']), var_export($typeOk, true), $xBad, $r['error'], $stdout));
+    $view = json_encode(array($r['code'], $r['body'], $r['page'], $r['notify'], $r['notify_types'], $r['lang_params'], $r['error_key'], $r['redirect_url']));
     if (in_array($name, h_neutral_redirect_cases($plugin), true)) {
-        $neutral[$name] = json_encode(array($r['code'], $r['body'], $r['page'], $r['notify'], $r['notify_types'], $r['lang_params'], $r['error_key'], $r['redirect_url']));
+        $neutral[$name] = $view;
     }
-    if ($name === $outageRef || in_array($name, $outageCases, true)) {
-        $outage[$name] = json_encode(array_intersect_key($r, array_flip($outageFields)));
+    if (in_array($name, h_outage_answer_cases(), true)) {
+        $outage[$name] = $view;
     }
 }
 // The buyer's view of every return whose token does not match is byte-identical.
 $views = array_unique(array_values($neutral));
 h_report(count($neutral) === count(h_neutral_redirect_cases($plugin)) && count($views) === 1, 'r_neutral_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($neutral) . ' cases', json_encode($neutral));
-// A return stopped by a database outage gets the answer of a token that does not match (see h_outage_answer_check()).
+// So is the view of every return stopped by a database outage, at the token read or at the order read.
 $views = array_unique(array_values($outage));
-h_report(count($outage) === count($outageCases) + 1 && count($views) === 1, 'r_outage_answer_same_as_token_mismatch',
+h_report(count($outage) === count(h_outage_answer_cases()) && count($views) === 1, 'r_outage_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($outage) . ' cases', json_encode($outage));
 
 foreach (array_keys(h_pay_cases()) as $name) {

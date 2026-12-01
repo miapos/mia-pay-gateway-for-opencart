@@ -72,6 +72,7 @@ $GLOBALS['H'] = array(
     'api' => $state['api'],
     'fail_update' => $state['fail_update'],
     'throw_after_status' => !empty($state['throw_after_status']),
+    'mail_error' => isset($state['mail_error']) ? $state['mail_error'] : null,
     'throw_before_status' => !empty($state['throw_before_status']),
     'sdk_missing' => !empty($state['sdk_missing']),
     'db_error' => isset($state['db_error']) ? $state['db_error'] : null,
@@ -273,6 +274,12 @@ class H_OrderModel
         if ($changed && $H['throw_after_status'] && (int)$status === 2) {
             $H['throw_after_status'] = false;
             throw new Exception('HARNESS: the order mail could not be sent');
+        }
+        if ($notify && $H['mail_error'] !== null) {
+            // The entry is saved, then the mail to the customer fails with this text.
+            $text = $H['mail_error'];
+            $H['mail_error'] = null;
+            throw new Exception($text);
         }
     }
 }
