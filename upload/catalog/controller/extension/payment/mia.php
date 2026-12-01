@@ -201,7 +201,12 @@ class ControllerExtensionPaymentMia extends Controller
             }
             if (!$orderBusy) {
                 // Not while another request holds the order: the note would wait for the lock once more.
-                $this->recordPaymentStartFailure($order_id, $error_message);
+                try {
+                    $this->recordPaymentStartFailure($order_id, $error_message);
+                } catch (Throwable $noteError) {
+                    // Nothing stops the buyer's failure page.
+                    $this->logSafely("Order ID $order_id: the failed payment start could not be recorded: " . $this->logText($this->stripStatement($noteError->getMessage())));
+                }
             }
 
             // Redirect to failure page with error message
@@ -219,27 +224,33 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * A note in the order history (not sent to the customer) that a payment could not be started, written
      * under the order lock with the order read again, so a status another request has just set is kept. An
-     * error here is logged and does not hide the first one.
+     * error here, taking the lock included (the database may be down), is logged and does not hide the first
+     * one.
      */
     private function recordPaymentStartFailure($orderId, $message)
     {
-        if (!$orderId || !$this->lockOrder($orderId)) {
+        if (!$orderId) {
             return;
         }
         try {
-            $current = $this->model_checkout_order->getOrder($orderId);
-            if ($current) {
-                $this->model_checkout_order->addOrderHistory(
-                    $orderId,
-                    $current['order_status_id'],
-                    sprintf($this->language->get('text_payment_failed'), $message),
-                    false
-                );
+            if (!$this->lockOrder($orderId)) {
+                return;
+            }
+            try {
+                $current = $this->model_checkout_order->getOrder($orderId);
+                if ($current) {
+                    $this->model_checkout_order->addOrderHistory(
+                        $orderId,
+                        $current['order_status_id'],
+                        sprintf($this->language->get('text_payment_failed'), $message),
+                        false
+                    );
+                }
+            } finally {
+                $this->unlockOrder($orderId);
             }
         } catch (Throwable $e) {
             $this->logSafely("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($this->stripStatement($e->getMessage())));
-        } finally {
-            $this->unlockOrder($orderId);
         }
     }
 
