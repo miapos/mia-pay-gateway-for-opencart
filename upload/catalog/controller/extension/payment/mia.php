@@ -27,6 +27,8 @@ class ControllerExtensionPaymentMia extends Controller
     // Seconds after a failed key fetch before the key is fetched again, so a flood of callbacks while the key
     // is not cached does not turn into a flood of API calls.
     const PUBLIC_KEY_RETRY_SECONDS = 60;
+    // Code of the errors pay() throws with a text of the module that the buyer may see as it is.
+    const BUYER_ERROR = 7710301;
 
     public function __construct($registry)
     {
@@ -82,36 +84,36 @@ class ControllerExtensionPaymentMia extends Controller
         $this->load->model('checkout/order');
         $this->load->language('extension/payment/mia');
 
+        $order_id = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
         try {
-            $order_id = $this->session->data['order_id'];
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
 
             $order_info = $this->model_checkout_order->getOrder($order_id);
             if (!$order_info) {
-                throw new Exception($this->language->get('error_no_order'));
+                throw $this->buyerError('error_no_order');
             }
 
             // A new payment only for an order placed with this payment method that is new or still waits for
             // payment. A paid, shipped or cancelled order would be set back to pending.
             if (!$this->isMiaOrder($order_info) || !$this->isPayable($order_info)) {
-                throw new Exception($this->language->get('error_invalid_session'));
+                throw $this->buyerError('error_invalid_session');
             }
 
             // Validate configuration
             if (empty($this->config->get('payment_mia_merchant_id')) ||
                 empty($this->config->get('payment_mia_terminal_id'))) {
-                throw new Exception($this->language->get('error_configuration'));
+                throw $this->buyerError('error_configuration');
             }
 
             // Ensure the currency is MDL
             if ($order_info['currency_code'] !== 'MDL') {
-                throw new Exception($this->language->get('error_currency_not_supported'));
+                throw $this->buyerError('error_currency_not_supported');
             }
 
             // Prepare MIA POS SDK
             $sdk = $this->miaSdk;
             if (!$sdk) {
-                throw new Exception($this->language->get('error_sdk_initialization'));
+                throw $this->buyerError('error_sdk_initialization');
             }
 
             // Random per-payment token for the success and fail URLs: the buyer's return must carry it
@@ -148,24 +150,24 @@ class ControllerExtensionPaymentMia extends Controller
                 $response = $sdk->createPayment($payment_data);
             } catch (Exception $e) {
                 $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($e->getMessage()));
-                throw new Exception($this->language->get('error_invalid_response'));
+                throw $this->buyerError('error_invalid_response');
             }
             $this->logIfDebug("MIA POS response: " . json_encode($response, JSON_PRETTY_PRINT), 'info');
 
             if (!isset($response['paymentId']) || !isset($response['checkoutPage'])) {
-                throw new Exception($this->language->get('error_invalid_response'));
+                throw $this->buyerError('error_invalid_response');
             }
 
             // A callback of an earlier payment may have paid the order meanwhile: the order is read again under
             // its lock, and the new payment is saved and the order set to pending only while it is still payable.
             if (!$this->lockOrder($order_id)) {
-                throw new Exception($this->language->get('error_invalid_session'));
+                throw $this->buyerError('error_invalid_session');
             }
             try {
                 $order_info = $this->model_checkout_order->getOrder($order_id);
                 if (!$order_info || !$this->isPayable($order_info)) {
                     $this->logIfDebug("Order ID $order_id no longer waits for payment, new payment {$response['paymentId']} not used", 'error');
-                    throw new Exception($this->language->get('error_invalid_session'));
+                    throw $this->buyerError('error_invalid_session');
                 }
                 // Save payment details in order history
                 $this->model_checkout_order->addOrderHistory(
@@ -183,31 +185,54 @@ class ControllerExtensionPaymentMia extends Controller
 
             // Redirect to payment page
             $this->response->redirect($response['checkoutPage']);
-        } catch (Exception $e) {
-            $error_message = $e->getMessage();
-            $this->logIfDebug("Payment error for order ID: $order_id - $error_message", 'error');
-
-            // Add an informative comment to the order history, under the order lock with the order read again,
-            // so a status another request has just set is kept
-            if ($this->lockOrder($order_id)) {
-                try {
-                    $current = $this->model_checkout_order->getOrder($order_id);
-                    if ($current) {
-                        $this->model_checkout_order->addOrderHistory(
-                            $order_id,
-                            $current['order_status_id'],
-                            sprintf($this->language->get('text_payment_failed'), $error_message),
-                            false
-                        );
-                    }
-                } finally {
-                    $this->unlockOrder($order_id);
-                }
+        } catch (Throwable $e) {
+            // The buyer and the order history get only texts of the module. Any other error (of the database or
+            // the mail, for one) can hold SQL or server details: it goes to the log only.
+            if ($e instanceof Exception && $e->getCode() === self::BUYER_ERROR) {
+                $error_message = $e->getMessage();
+                $this->logIfDebug("Payment error for order ID: $order_id - $error_message", 'error');
+            } else {
+                $error_message = $this->language->get('error_payment_start');
+                $this->logError("Payment for order ID $order_id could not be started: " . $this->logText($e->getMessage()));
             }
+            $this->recordPaymentStartFailure($order_id, $error_message);
 
             // Redirect to failure page with error message
             $this->session->data['error'] = $error_message;
             $this->response->redirect($this->url->link('checkout/failure', '', true));
+        }
+    }
+
+    /** An error of pay() whose message is a text of the module, shown to the buyer as it is. */
+    private function buyerError($messageKey)
+    {
+        return new Exception($this->language->get($messageKey), self::BUYER_ERROR);
+    }
+
+    /**
+     * A note in the order history (not sent to the customer) that a payment could not be started, written
+     * under the order lock with the order read again, so a status another request has just set is kept. An
+     * error here is logged and does not hide the first one.
+     */
+    private function recordPaymentStartFailure($orderId, $message)
+    {
+        if (!$orderId || !$this->lockOrder($orderId)) {
+            return;
+        }
+        try {
+            $current = $this->model_checkout_order->getOrder($orderId);
+            if ($current) {
+                $this->model_checkout_order->addOrderHistory(
+                    $orderId,
+                    $current['order_status_id'],
+                    sprintf($this->language->get('text_payment_failed'), $message),
+                    false
+                );
+            }
+        } catch (Throwable $e) {
+            $this->logError("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($e->getMessage()));
+        } finally {
+            $this->unlockOrder($orderId);
         }
     }
 
