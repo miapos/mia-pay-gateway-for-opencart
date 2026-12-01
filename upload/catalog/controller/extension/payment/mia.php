@@ -150,7 +150,7 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $response = $sdk->createPayment($payment_data);
             } catch (Exception $e) {
-                $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($e->getMessage()));
+                $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($this->stripStatement($e->getMessage())));
                 throw $this->buyerError('error_invalid_response');
             }
             $this->logIfDebug("MIA POS response: " . json_encode($response, JSON_PRETTY_PRINT), 'info');
@@ -197,7 +197,7 @@ class ControllerExtensionPaymentMia extends Controller
                 $this->logSafely("Payment error for order ID: $order_id - $error_message", false);
             } else {
                 $error_message = $this->language->get('error_payment_start');
-                $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($e->getMessage()));
+                $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($this->stripStatement($e->getMessage())));
             }
             if (!$orderBusy) {
                 // Not while another request holds the order: the note would wait for the lock once more.
@@ -237,7 +237,7 @@ class ControllerExtensionPaymentMia extends Controller
                 );
             }
         } catch (Throwable $e) {
-            $this->logSafely("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($e->getMessage()));
+            $this->logSafely("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($this->stripStatement($e->getMessage())));
         } finally {
             $this->unlockOrder($orderId);
         }
@@ -305,7 +305,7 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $isSignatureValid = $this->verifySignature($sdk, $resultStr, $callbackData['signature']);
             } catch (Exception $e) {
-                $this->logError("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
+                $this->logError("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($this->stripStatement($e->getMessage())));
                 http_response_code(503);
                 echo 'Signature check failed, retry later';
                 return;
@@ -395,7 +395,7 @@ class ControllerExtensionPaymentMia extends Controller
             echo 'OK';
         } catch (Throwable $e) {
             // A log that fails too does not stop the answer: MIA POS retries a 500.
-            $this->logSafely("MIA POS callback processing error, MIA POS will retry: " . $this->logText($e->getMessage()));
+            $this->logSafely("MIA POS callback processing error, MIA POS will retry: " . $this->logText($this->stripStatement($e->getMessage())));
             http_response_code(500);
             echo 'Internal server error';
         }
@@ -467,7 +467,7 @@ class ControllerExtensionPaymentMia extends Controller
             } catch (Throwable $e) {
                 // The token cannot be checked: nothing about the order is read, the buyer gets the answer of a
                 // token that does not match.
-                $this->logSafely("{$type} URL: the token for order ID $orderId could not be checked: " . $this->logText($e->getMessage()));
+                $this->logSafely("{$type} URL: the token for order ID $orderId could not be checked: " . $this->logText($this->stripStatement($e->getMessage())));
             }
         }
         $payId = null;
@@ -522,7 +522,7 @@ class ControllerExtensionPaymentMia extends Controller
             }
             $paymentStatus = $this->miaSdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logIfDebug("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($e->getMessage()), 'error');
+            $this->logIfDebug("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())), 'error');
             $this->redirectWithError('checkout/checkout', 'error_payment_verification');
             return;
         }
@@ -587,7 +587,7 @@ class ControllerExtensionPaymentMia extends Controller
      */
     private function returnFailed($type, $orderId, $e)
     {
-        $this->logSafely("{$type} URL: the return for order ID $orderId failed, order left to the callback: " . $this->logText($e->getMessage()));
+        $this->logSafely("{$type} URL: the return for order ID $orderId failed, order left to the callback: " . $this->logText($this->stripStatement($e->getMessage())));
         $state = '';
         try {
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
@@ -597,7 +597,7 @@ class ControllerExtensionPaymentMia extends Controller
                 $state = 'awaiting';
             }
         } catch (Throwable $readError) {
-            $this->logSafely("{$type} URL: order ID $orderId could not be read again: " . $this->logText($readError->getMessage()));
+            $this->logSafely("{$type} URL: order ID $orderId could not be read again: " . $this->logText($this->stripStatement($readError->getMessage())));
         }
         if ($state === 'paid') {
             $this->response->redirect($this->url->link('checkout/success', '', true));
@@ -709,7 +709,7 @@ class ControllerExtensionPaymentMia extends Controller
         try {
             $payment = $sdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logError("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
+            $this->logError("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($this->stripStatement($e->getMessage())));
             return [503, 'Payment status check failed, retry later'];
         }
 
@@ -761,7 +761,7 @@ class ControllerExtensionPaymentMia extends Controller
         try {
             $payment = $sdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logError("MIA POS callback: status of earlier payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
+            $this->logError("MIA POS callback: status of earlier payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($this->stripStatement($e->getMessage())));
             return [503, 'Payment status check failed, retry later'];
         }
 
@@ -1263,17 +1263,19 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * Logs an error even with debug off. The message can hold values from a callback (a payment id, for one):
-     * control characters are replaced, so a value cannot start a forged log entry.
+     * control characters are replaced, so a value cannot start a forged log entry. The SQL statement of a
+     * database error is left out (stripStatement()).
      */
     private function logError($message)
     {
-        $this->log->write('mia error: ' . $this->logLine($message));
+        $this->log->write('mia error: ' . $this->logLine($this->stripStatement($message)));
     }
 
     /**
      * Logs a message in a catch block that must still answer: always (logError()), or as an error with debug
      * logging on only. When the log fails as well (its file cannot be written, for one), the failure and the
-     * message go to the PHP error log and the failure does not escape.
+     * message go to the PHP error log, without the SQL statement of a database error, and the failure does not
+     * escape.
      */
     private function logSafely($message, $always = true)
     {
@@ -1284,8 +1286,32 @@ class ControllerExtensionPaymentMia extends Controller
                 $this->logIfDebug($message, 'error');
             }
         } catch (Throwable $e) {
-            error_log('mia error: a log entry could not be written: ' . $this->logText($e->getMessage()) . '; entry: ' . $this->logLine($message));
+            error_log('mia error: a log entry could not be written: ' . $this->logText($this->stripStatement($e->getMessage())) . '; entry: ' . $this->logLine($this->stripStatement($message)));
         }
+    }
+
+    /**
+     * A text as it may go to the log without an SQL statement, which can hold the buyer's data and the return
+     * token. OpenCart's database errors carry the statement after the line break that follows "Error No"; the
+     * text is cut there, and then at its first SQL keyword, for errors in another form and for the part of a
+     * syntax error that quotes the statement.
+     */
+    private function stripStatement($text)
+    {
+        $text = (string)$text;
+        $cut = false;
+        $errorNo = strpos($text, 'Error No:');
+        $pos = $errorNo === false ? false : stripos($text, '<br', $errorNo);
+        if ($pos !== false) {
+            $text = substr($text, 0, $pos);
+            $cut = true;
+        }
+        if (preg_match('/\b(?:INSERT|UPDATE|SELECT|DELETE|REPLACE)\b/i', $text, $match, PREG_OFFSET_CAPTURE)) {
+            $text = substr($text, 0, $match[0][1]);
+            $cut = true;
+        }
+        $text = str_ireplace(['<br />', '<br/>', '<br>'], ' ', $text);
+        return $cut ? rtrim($text) . ' (SQL statement not logged)' : $text;
     }
 
     /** A log message on one line: control characters replaced. */
