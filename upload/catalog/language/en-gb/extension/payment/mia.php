@@ -11,6 +11,7 @@ $_['text_order_description'] = 'Payment for Order #%s';
 $_['text_payment_initiated'] = 'Payment initiated. Payment ID: %s';
 $_['text_payment_failed'] = 'Payment attempt failed: %s';
 $_['error_payment_start'] = 'The payment could not be started. Please try again or choose another payment method.';
+$_['error_order_busy'] = 'The order is being updated right now. Please try again in a minute.';
 
 $_['error_invalid_session'] = 'Invalid session. The order does not match your session. Please try again.';
 $_['error_no_order'] = 'Order not found. Please check your order details and try again.';

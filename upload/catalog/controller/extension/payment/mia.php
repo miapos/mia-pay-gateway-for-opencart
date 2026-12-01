@@ -85,6 +85,7 @@ class ControllerExtensionPaymentMia extends Controller
         $this->load->language('extension/payment/mia');
 
         $order_id = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
+        $orderBusy = false;
         try {
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
 
@@ -161,7 +162,9 @@ class ControllerExtensionPaymentMia extends Controller
             // A callback of an earlier payment may have paid the order meanwhile: the order is read again under
             // its lock, and the new payment is saved and the order set to pending only while it is still payable.
             if (!$this->lockOrder($order_id)) {
-                throw $this->buyerError('error_invalid_session');
+                // Another request (a callback, the buyer's return) is updating the order: the buyer may retry.
+                $orderBusy = true;
+                throw $this->buyerError('error_order_busy');
             }
             try {
                 $order_info = $this->model_checkout_order->getOrder($order_id);
@@ -195,7 +198,10 @@ class ControllerExtensionPaymentMia extends Controller
                 $error_message = $this->language->get('error_payment_start');
                 $this->logError("Payment for order ID $order_id could not be started: " . $this->logText($e->getMessage()));
             }
-            $this->recordPaymentStartFailure($order_id, $error_message);
+            if (!$orderBusy) {
+                // Not while another request holds the order: the note would wait for the lock once more.
+                $this->recordPaymentStartFailure($order_id, $error_message);
+            }
 
             // Redirect to failure page with error message
             $this->session->data['error'] = $error_message;
