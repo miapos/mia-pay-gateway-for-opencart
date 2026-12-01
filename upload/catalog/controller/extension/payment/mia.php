@@ -1204,10 +1204,19 @@ class ControllerExtensionPaymentMia extends Controller
         return $result_str;
     }
 
-    /** Logs an error even with debug off. */
+    /**
+     * Logs an error even with debug off. The message can hold values from a callback (a payment id, for one):
+     * control characters are replaced, so a value cannot start a forged log entry.
+     */
     private function logError($message)
     {
-        $this->log->write("mia error: $message");
+        $this->log->write('mia error: ' . $this->logLine($message));
+    }
+
+    /** A log message on one line: control characters replaced. */
+    private function logLine($message)
+    {
+        return preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string)$message);
     }
 
     /**
@@ -1219,7 +1228,7 @@ class ControllerExtensionPaymentMia extends Controller
     private function logIfDebug($message, $type = 'info')
     {
         if ($this->config->get('payment_mia_debug')) {
-            $this->log->write("mia $type: $message");
+            $this->log->write("mia $type: " . $this->logLine($message));
         }
     }
 }
