@@ -459,7 +459,9 @@ class ControllerExtensionPaymentMia extends Controller
      * and only by what the MIA POS API answers for the payment of that token: paid when the API shows a
      * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
      * order's current payment only. An API error, an answer without a known status or an answer for another
-     * order, terminal or amount change nothing.
+     * order, terminal or amount change nothing. An API error shows the neutral "being processed" message, as
+     * the token has matched and the callback completes the order; the other answers show the verification
+     * error.
      */
     private function processRouteUrl($type)
     {
@@ -538,7 +540,8 @@ class ControllerExtensionPaymentMia extends Controller
             $paymentStatus = $this->miaSdk->getPaymentStatus($payId);
         } catch (Exception $e) {
             $this->logIfDebug("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())), 'error');
-            $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            // Not an error: a buyer who has paid may pay again; the callback, retried by MIA POS, completes the order.
+            $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
         $this->logIfDebug("Payment status response: " . $this->logText(json_encode($paymentStatus)), 'info');
