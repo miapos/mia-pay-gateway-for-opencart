@@ -191,9 +191,7 @@ class ControllerExtensionPaymentMia extends Controller
 
             $callbackData = json_decode($rawPost, true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                $this->logIfDebug("MIA POS callback JSON decode error: " . json_last_error_msg(), 'error');
-                http_response_code(400);
-                echo 'Invalid JSON data';
+                $this->refuseCallback('JSON decode error: ' . json_last_error_msg());
                 return;
             }
 
@@ -204,9 +202,7 @@ class ControllerExtensionPaymentMia extends Controller
                 $callbackData['result']['status'],
                 $callbackData['result']['paymentId']) || !is_array($callbackData['result'])
             ) {
-                $this->logIfDebug("Mia Pos invalid callback data structure", 'error');
-                http_response_code(400);
-                echo 'Invalid callback data structure';
+                $this->refuseCallback('invalid callback data structure');
                 return;
             }
 
@@ -224,9 +220,7 @@ class ControllerExtensionPaymentMia extends Controller
             // looked up, so the answer tells nothing about which orders exist.
             $terminalId = (string)$this->config->get('payment_mia_terminal_id');
             if (!isset($result['terminalId']) || !is_string($result['terminalId']) || $result['terminalId'] !== $terminalId) {
-                $this->logIfDebug("MIA POS callback refused: the payment is not from this shop's terminal", 'error');
-                http_response_code(400);
-                echo 'Payment does not belong to this shop';
+                $this->refuseCallback("the payment is not from this shop's terminal");
                 return;
             }
 
@@ -234,14 +228,11 @@ class ControllerExtensionPaymentMia extends Controller
                 $resultStr = $this->formSignStringByResult($result);
             } catch (InvalidArgumentException $e) {
                 // The message names fields of the request: not logged before the signature is verified.
-                $this->logIfDebug("MIA POS callback refused: result fields missing, not signed by MIA POS or not signable", 'error');
-                http_response_code(400);
-                echo 'Invalid callback data';
+                $this->refuseCallback('result fields missing, not signed by MIA POS or not signable');
                 return;
             }
             if (!is_string($callbackData['signature']) || $callbackData['signature'] === '') {
-                http_response_code(400);
-                echo 'Invalid signature';
+                $this->refuseCallback('signature missing or not a string');
                 return;
             }
             try {
@@ -253,9 +244,7 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
             if (!$isSignatureValid) {
-                $this->logIfDebug("Mia Pos Invalid signature for callback data", 'error');
-                http_response_code(400);
-                echo 'Invalid signature';
+                $this->refuseCallback('invalid signature');
                 return;
             }
 
@@ -362,6 +351,17 @@ class ControllerExtensionPaymentMia extends Controller
             http_response_code(500);
             echo 'Internal server error';
         }
+    }
+
+    /**
+     * Refuses a callback before its signature is verified. Every such refusal gets the same answer, so a
+     * caller cannot tell which terminal codes belong to the shop; the reason goes to the log only.
+     */
+    private function refuseCallback($reason)
+    {
+        $this->logIfDebug('MIA POS callback refused: ' . $reason, 'error');
+        http_response_code(400);
+        echo 'Invalid callback';
     }
 
     public function success()
