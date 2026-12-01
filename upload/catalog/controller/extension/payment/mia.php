@@ -144,7 +144,7 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $response = $sdk->createPayment($payment_data);
             } catch (Exception $e) {
-                $this->logIfDebug("Payment for order ID $order_id could not be created: " . $this->logText($e->getMessage()), 'error');
+                $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($e->getMessage()));
                 throw new Exception($this->language->get('error_invalid_response'));
             }
             $this->logIfDebug("MIA POS response: " . json_encode($response, JSON_PRETTY_PRINT), 'info');
@@ -257,8 +257,9 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $resultStr = $this->formSignStringByResult($result);
             } catch (InvalidArgumentException $e) {
-                // The message names fields of the request: not logged before the signature is verified.
-                $this->refuseCallback('result fields missing, not signed by MIA POS or not signable');
+                // The message names fields of the request: not logged before the signature is verified. Logged
+                // even with debug off: a field MIA POS starts sending makes every callback fail here.
+                $this->refuseCallback('result fields missing, not signed by MIA POS or not signable', true);
                 return;
             }
             if (!is_string($callbackData['signature']) || $callbackData['signature'] === '') {
@@ -284,24 +285,24 @@ class ControllerExtensionPaymentMia extends Controller
 
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
             if (!$orderInfo) {
-                $this->logIfDebug("MIA POS callback order not found for ID: $orderId", 'error');
+                $this->logError("MIA POS callback refused: order ID $orderId not found, payment ID $payId");
                 http_response_code(404);
                 echo 'Order not found';
                 return;
             }
             if (!$this->isMiaOrder($orderInfo)) {
-                $this->logIfDebug("MIA POS callback refused: order ID $orderId is not paid with MIA POS", 'error');
-                http_response_code(400);
-                echo 'Payment does not belong to this order';
+                list($code, $body) = $this->refuseSignedCallback($orderId, $payId, (string)$result['status'], 'order is not paid with MIA POS', 400, 'Payment does not belong to this order');
+                http_response_code($code);
+                echo $body;
                 return;
             }
 
             $paymentDetails = $this->getPaymentDetails($orderId);
             $currentPayId = (string)$paymentDetails['paymentId'];
             if ($currentPayId === '') {
-                $this->logIfDebug("MIA POS callback refused: order ID $orderId has no MIA POS payment", 'error');
-                http_response_code(400);
-                echo 'Order has no MIA POS payment';
+                list($code, $body) = $this->refuseSignedCallback($orderId, $payId, (string)$result['status'], 'order has no MIA POS payment', 400, 'Order has no MIA POS payment');
+                http_response_code($code);
+                echo $body;
                 return;
             }
 
@@ -359,7 +360,7 @@ class ControllerExtensionPaymentMia extends Controller
                     break;
 
                 default:
-                    $this->logIfDebug("MIA POS callback unknown payment status received for order ID $orderId: $resultStatus", 'error');
+                    $this->logError("MIA POS callback refused: unknown payment status for order ID $orderId, payment ID $payId, status " . $this->logText($resultStatus));
                     http_response_code(400);
                     echo 'Unknown payment status';
                     return;
@@ -378,11 +379,30 @@ class ControllerExtensionPaymentMia extends Controller
      * Refuses a callback before its signature is verified. Every such refusal gets the same answer, so a
      * caller cannot tell which terminal codes belong to the shop; the reason goes to the log only.
      */
-    private function refuseCallback($reason)
+    private function refuseCallback($reason, $alwaysLog = false)
     {
-        $this->logIfDebug('MIA POS callback refused: ' . $reason, 'error');
+        if ($alwaysLog) {
+            $this->logError('MIA POS callback refused: ' . $reason);
+        } else {
+            $this->logIfDebug('MIA POS callback refused: ' . $reason, 'error');
+        }
         http_response_code(400);
         echo 'Invalid callback';
+    }
+
+    /**
+     * Refuses a callback whose signature is valid, logged even with debug off. For a successful payment, the
+     * staff also get a note on the order (503 while another request holds the order, so MIA POS retries).
+     *
+     * @return array [HTTP code, body]
+     */
+    private function refuseSignedCallback($orderId, $payId, $status, $reason, $code, $body)
+    {
+        $this->logError("MIA POS callback refused: $reason, order ID $orderId, payment ID $payId, status " . $this->logText($status));
+        if ($status === $this->p_success && !$this->recordUnappliedPayment($orderId, $payId, $reason)) {
+            return [503, 'Order is busy, retry later'];
+        }
+        return [$code, $body];
     }
 
     public function success()
@@ -609,7 +629,7 @@ class ControllerExtensionPaymentMia extends Controller
             return [503, 'Payment not confirmed yet, retry later'];
         }
         if ($status !== $this->p_success) {
-            $this->logIfDebug("MIA POS callback: MIA POS shows payment $payId of order ID $orderId as $status, order not changed", 'error');
+            $this->logError("MIA POS callback refused: MIA POS shows payment $payId of order ID $orderId as $status, order not changed");
             return [200, 'OK'];
         }
 
@@ -638,8 +658,7 @@ class ControllerExtensionPaymentMia extends Controller
         $startedPayIds = $this->getStartedPaymentIds($orderId);
         $index = array_search(strtolower($payId), array_map('strtolower', $startedPayIds), true);
         if ($index === false) {
-            $this->logIfDebug("MIA POS callback refused: payment $payId was not started for order ID $orderId", 'error');
-            return [400, 'Payment does not belong to this order'];
+            return $this->refuseSignedCallback($orderId, $payId, $status, 'payment not started for this order', 400, 'Payment does not belong to this order');
         }
         // From here on the id saved in the order history is used, not the one from the callback.
         $payId = $startedPayIds[$index];
@@ -662,7 +681,7 @@ class ControllerExtensionPaymentMia extends Controller
             return [503, 'Payment not confirmed yet, retry later'];
         }
         if ($apiStatus !== $this->p_success) {
-            $this->logIfDebug("MIA POS callback: MIA POS shows earlier payment $payId of order ID $orderId as $apiStatus, order not changed", 'error');
+            $this->logError("MIA POS callback refused: MIA POS shows earlier payment $payId of order ID $orderId as $apiStatus, order not changed");
             return [200, 'OK'];
         }
 
@@ -685,7 +704,7 @@ class ControllerExtensionPaymentMia extends Controller
             case 'not_awaiting':
                 return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'order does not wait for payment'));
             case 'mismatch':
-                $this->logIfDebug("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText(json_encode($payment)), 'error');
+                $this->logError("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText(json_encode($payment)));
                 if ($this->paymentStatus($payment) === $this->p_success) {
                     return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'terminal, order, amount or currency differ'));
                 }
@@ -774,7 +793,7 @@ class ControllerExtensionPaymentMia extends Controller
         $orderInfo = $this->model_checkout_order->getOrder($orderId);
         $successStatusId = (string)$this->config->get('payment_mia_order_success_status_id');
         if (!$orderInfo || (string)$orderInfo['order_status_id'] !== $successStatusId) {
-            $this->logIfDebug("MIA POS: order ID $orderId could not be completed by payment $payId", 'error');
+            $this->logError("MIA POS: order ID $orderId could not be completed by payment $payId");
             return false;
         }
         return true;
@@ -866,7 +885,7 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * A successful payment that MIA POS confirmed but that was not applied to the order: a note in the order
-     * history that the customer does not see (added once) and a warning in the log, written even with debug
+     * history that the customer does not see (added once) and an error in the log, written even with debug
      * off, once with the note. The order status is not changed. The note is added under the order lock with
      * the order read again, so it never writes back a status another request has just changed, and parallel
      * callbacks add it once. It is added even if the order has become paid meanwhile: the current payment id
@@ -878,7 +897,7 @@ class ControllerExtensionPaymentMia extends Controller
     {
         $note = sprintf('MIA POS: payment %s received but not applied (%s) - check manually', $this->noteValue($payId), $reason);
         if (!$this->lockOrder($orderId)) {
-            $this->log->write("mia warning: order $orderId: $note (order busy, note not added yet, MIA POS will retry)");
+            $this->logError("order $orderId: $note (order busy, note not added yet, MIA POS will retry)");
             return false;
         }
         try {
@@ -887,7 +906,7 @@ class ControllerExtensionPaymentMia extends Controller
                 $query = $this->db->query("SELECT COUNT(*) AS total FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment = '" . $this->db->escape($note) . "'");
                 if (empty($query->row['total'])) {
                     $this->model_checkout_order->addOrderHistory($orderId, $orderInfo['order_status_id'], $note, false);
-                    $this->log->write("mia warning: order $orderId: $note");
+                    $this->logError("order $orderId: $note");
                 }
             }
         } finally {
@@ -1136,6 +1155,12 @@ class ControllerExtensionPaymentMia extends Controller
         );
 
         return $result_str;
+    }
+
+    /** Logs an error even with debug off. */
+    private function logError($message)
+    {
+        $this->log->write("mia error: $message");
     }
 
     /**
