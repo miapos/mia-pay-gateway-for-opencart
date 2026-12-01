@@ -836,8 +836,9 @@ class ControllerExtensionPaymentMia extends Controller
      * A successful payment that MIA POS confirmed but that was not applied to the order: a note in the order
      * history that the customer does not see (added once) and a warning in the log, written even with debug
      * off, once with the note. The order status is not changed. The note is added under the order lock with
-     * the order read again, so it never writes back a status another request has just changed, parallel
-     * callbacks add it once, and a payment another request has applied in the meantime gets no note.
+     * the order read again, so it never writes back a status another request has just changed, and parallel
+     * callbacks add it once. It is added even if the order has become paid meanwhile: the current payment id
+     * cannot tell whether this payment paid it, and a note too many is safer than a double payment nobody sees.
      *
      * @return bool False when the order lock was not obtained: the note is not added yet, MIA POS should retry.
      */
@@ -848,27 +849,17 @@ class ControllerExtensionPaymentMia extends Controller
             $this->log->write("mia warning: order $orderId: $note (order busy, note not added yet, MIA POS will retry)");
             return false;
         }
-        $added = false;
         try {
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
-            if ($orderInfo && $this->isPaidStatus($orderInfo)
-                && strtolower((string)$this->getPaymentDetails($orderId)['paymentId']) === strtolower((string)$payId)
-            ) {
-                // Paid by this very payment since the caller released the lock: nothing to check.
-                return true;
-            }
             if ($orderInfo) {
                 $query = $this->db->query("SELECT COUNT(*) AS total FROM " . DB_PREFIX . "order_history WHERE order_id = '" . (int)$orderId . "' AND comment = '" . $this->db->escape($note) . "'");
                 if (empty($query->row['total'])) {
                     $this->model_checkout_order->addOrderHistory($orderId, $orderInfo['order_status_id'], $note, false);
-                    $added = true;
+                    $this->log->write("mia warning: order $orderId: $note");
                 }
             }
         } finally {
             $this->unlockOrder($orderId);
-        }
-        if ($added) {
-            $this->log->write("mia warning: order $orderId: $note");
         }
         return true;
     }
