@@ -190,13 +190,14 @@ class ControllerExtensionPaymentMia extends Controller
             $this->response->redirect($response['checkoutPage']);
         } catch (Throwable $e) {
             // The buyer and the order history get only texts of the module. Any other error (of the database or
-            // the mail, for one) can hold SQL or server details: it goes to the log only.
+            // the mail, for one) can hold SQL or server details: it goes to the log only, and a log that fails
+            // too does not stop the answer.
             if ($e instanceof Exception && $e->getCode() === self::BUYER_ERROR) {
                 $error_message = $e->getMessage();
-                $this->logIfDebug("Payment error for order ID: $order_id - $error_message", 'error');
+                $this->logSafely("Payment error for order ID: $order_id - $error_message", false);
             } else {
                 $error_message = $this->language->get('error_payment_start');
-                $this->logError("Payment for order ID $order_id could not be started: " . $this->logText($e->getMessage()));
+                $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($e->getMessage()));
             }
             if (!$orderBusy) {
                 // Not while another request holds the order: the note would wait for the lock once more.
@@ -236,7 +237,7 @@ class ControllerExtensionPaymentMia extends Controller
                 );
             }
         } catch (Throwable $e) {
-            $this->logError("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($e->getMessage()));
+            $this->logSafely("Order ID $orderId: the note on the failed payment start could not be added: " . $this->logText($e->getMessage()));
         } finally {
             $this->unlockOrder($orderId);
         }
@@ -458,7 +459,16 @@ class ControllerExtensionPaymentMia extends Controller
             ? $this->request->get['salt']
             : '';
 
-        $startedPayments = $orderId && $receivedSalt !== '' ? $this->getStartedPayments($orderId) : [];
+        $startedPayments = [];
+        if ($orderId && $receivedSalt !== '') {
+            try {
+                $startedPayments = $this->getStartedPayments($orderId);
+            } catch (Throwable $e) {
+                // The token cannot be checked: nothing about the order is read, the buyer gets the answer of a
+                // token that does not match.
+                $this->logSafely("{$type} URL: the token for order ID $orderId could not be checked: " . $this->logText($e->getMessage()));
+            }
+        }
         $payId = null;
         foreach ($startedPayments as $payment) {
             if (hash_equals($payment['salt'], $receivedSalt)) {
@@ -473,6 +483,19 @@ class ControllerExtensionPaymentMia extends Controller
         $current = end($startedPayments);
         $isCurrentPayment = strtolower($payId) === strtolower($current['paymentId']);
 
+        try {
+            $this->processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment);
+        } catch (Throwable $e) {
+            $this->returnFailed($type, $orderId, $e);
+        }
+    }
+
+    /**
+     * The buyer's return with a token that matches payment $payId of the order, the order's current payment
+     * when $isCurrentPayment: see processRouteUrl().
+     */
+    private function processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment)
+    {
         $orderInfo = $this->model_checkout_order->getOrder($orderId);
         if (!$orderInfo || !$this->isMiaOrder($orderInfo)) {
             $this->logIfDebug("{$type} URL: order ID $orderId is not paid with MIA POS", 'error');
@@ -552,6 +575,34 @@ class ControllerExtensionPaymentMia extends Controller
         }
         $this->setOrderStatusByPayment($orderId, 'pending', $payId, $paymentStatus, $type);
         $this->response->redirect($this->url->link('checkout/checkout', '', true));
+    }
+
+    /**
+     * The buyer's return, with a valid token, stopped on an error: of the database (its text holds the SQL
+     * query), of a mail or of an extension. The detail goes to the log only, and the order is read again: paid,
+     * the buyer sees the success page; still waiting for payment, the neutral "being processed" message (the
+     * callback completes the order); otherwise, or when the order cannot be read, the payment verification
+     * error.
+     */
+    private function returnFailed($type, $orderId, $e)
+    {
+        $this->logSafely("{$type} URL: the return for order ID $orderId failed, order left to the callback: " . $this->logText($e->getMessage()));
+        $state = '';
+        try {
+            $orderInfo = $this->model_checkout_order->getOrder($orderId);
+            if ($orderInfo && $this->isPaidStatus($orderInfo)) {
+                $state = 'paid';
+            } elseif ($orderInfo && $this->isAwaitingPayment($orderInfo)) {
+                $state = 'awaiting';
+            }
+        } catch (Throwable $readError) {
+            $this->logSafely("{$type} URL: order ID $orderId could not be read again: " . $this->logText($readError->getMessage()));
+        }
+        if ($state === 'paid') {
+            $this->response->redirect($this->url->link('checkout/success', '', true));
+            return;
+        }
+        $this->redirectWithError('checkout/checkout', $state === 'awaiting' ? 'text_payment_processing' : 'error_payment_verification');
     }
 
     /** Sends the buyer to the page with a message in the error box of the page. */
@@ -1216,6 +1267,24 @@ class ControllerExtensionPaymentMia extends Controller
     private function logError($message)
     {
         $this->log->write('mia error: ' . $this->logLine($message));
+    }
+
+    /**
+     * Logs a message in a catch block that must still answer: always (logError()), or as an error with debug
+     * logging on only. When the log fails as well (its file cannot be written, for one), the failure and the
+     * message go to the PHP error log and the failure does not escape.
+     */
+    private function logSafely($message, $always = true)
+    {
+        try {
+            if ($always) {
+                $this->logError($message);
+            } else {
+                $this->logIfDebug($message, 'error');
+            }
+        } catch (Throwable $e) {
+            error_log('mia error: a log entry could not be written: ' . $this->logText($e->getMessage()) . '; entry: ' . $this->logLine($message));
+        }
     }
 
     /** A log message on one line: control characters replaced. */
