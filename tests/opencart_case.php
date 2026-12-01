@@ -75,6 +75,7 @@ $GLOBALS['H'] = array(
     'throw_before_status' => !empty($state['throw_before_status']),
     'sdk_missing' => !empty($state['sdk_missing']),
     'db_error' => isset($state['db_error']) ? $state['db_error'] : null,
+    'log_fails' => !empty($state['log_fails']),
     'key_down' => !empty($state['key_down']),
     'lock' => isset($state['lock']) ? $state['lock'] : 'ok',
     'mia_order' => !isset($state['mia_order']) || $state['mia_order'],
@@ -97,6 +98,10 @@ $GLOBALS['H'] = array(
 if (isset($state['key_failed_ago'])) {
     $GLOBALS['H']['cache'][$failedKey] = time() - $state['key_failed_ago'];
 }
+// The PHP error log, read back by h_finish(): where the module writes a log entry its own log cannot take.
+$GLOBALS['H_ERRLOG'] = tempnam(sys_get_temp_dir(), 'herr');
+ini_set('log_errors', '1');
+ini_set('error_log', $GLOBALS['H_ERRLOG']);
 $GLOBALS['H_CACHE_KEY'] = $cacheKey;
 $GLOBALS['H_FAILED_KEY'] = $failedKey;
 $GLOBALS['H_STATUS'] = $STATUS;
@@ -152,7 +157,15 @@ abstract class Controller
 class Log
 {
     public function __construct($f) {}
-    public function write($m) { $GLOBALS['H']['log'][] = $m; }
+
+    /** Scenario 'log_fails': the log file cannot be written for the entries logged as errors. */
+    public function write($m)
+    {
+        if ($GLOBALS['H']['log_fails'] && strpos($m, 'mia error: ') === 0) {
+            throw new Exception('HARNESS_LOG_DETAIL fopen(/var/www/storage/logs/mia_pos_pay.log): Failed to open stream: Permission denied');
+        }
+        $GLOBALS['H']['log'][] = $m;
+    }
 }
 
 class H_Config
@@ -205,7 +218,7 @@ class H_OrderModel
     public function addOrderHistory($id, $status, $comment = '', $notify = false)
     {
         $H = &$GLOBALS['H'];
-        if ($H['db_error'] !== null) {
+        if ($H['db_error'] === 'exception' || $H['db_error'] === 'error') {
             // A database error before anything is saved; its text holds SQL details.
             $kind = $H['db_error'];
             $H['db_error'] = null;
@@ -293,6 +306,11 @@ class H_DB
 
     public function query($sql)
     {
+        if ($GLOBALS['H']['db_error'] === 'token_read' && strpos($sql, "LIKE 'mia_payment_id: %'") !== false) {
+            // Scenario db_error token_read: the payments started for the order (with their tokens) cannot be read.
+            $GLOBALS['H']['db_error'] = null;
+            throw new Exception("HARNESS_SQL_DETAIL Too many connections; SELECT comment FROM oc_order_history WHERE order_id = '5'");
+        }
         if (preg_match("/(GET_LOCK|RELEASE_LOCK)\\('((?:[^'\\\\]|\\\\.)*)'/", $sql, $m)) {
             $GLOBALS['H']['lock_names'][] = stripslashes($m[2]);
         }
@@ -383,6 +401,7 @@ function h_finish()
     $body = ob_get_contents();
     $err = error_get_last();
     $H = $GLOBALS['H'];
+    register_shutdown_function(function () { @unlink($GLOBALS['H_ERRLOG']); });
     $neutral = array_search((int)$H['status'], $GLOBALS['H_STATUS'], true);
     $staff = array();
     $customer = array();
@@ -424,7 +443,7 @@ function h_finish()
         'customer_notes' => $customer,
         'notify_types' => array(),
         'cache' => $cacheKey,
-        'errlog' => '',
+        'errlog' => (string)@file_get_contents($GLOBALS['H_ERRLOG']),
         'key_failed' => isset($H['cache'][$GLOBALS['H_FAILED_KEY']]),
         'marker' => h_marker($H['history']),
         'marker_first' => h_marker_first($H['history']),

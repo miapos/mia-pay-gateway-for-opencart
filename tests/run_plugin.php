@@ -65,7 +65,8 @@ function h_customer_notes_clean($r)
  * The checks an expectation adds (its extras), each optional: [ok, description of what failed].
  * key_calls, cache, key_failed: public key fetches, the key cached afterwards, a failed fetch recorded.
  * log / no_log: text a log line must hold / that no log line may hold (one text or a list). errlog: text the
- * PHP error log must hold (CS-Cart, written whatever its log settings). log_line_break_mark: a value with a
+ * PHP error log must hold (CS-Cart, written whatever its log settings). php_errlog: text the PHP error log
+ * must hold, both modules (where a log entry goes when the shop's log fails). log_line_break_mark: a value with a
  * line break before this mark did not start an entry of its own in the file log (CS-Cart: the PHP error
  * log, OpenCart: its log). note, no_note, notes_count: the staff notes on the order. marker: the payment
  * recorded as the one that paid the order; marker_first: it was recorded before (CS-Cart) or with (OpenCart)
@@ -107,6 +108,9 @@ function h_extras_ok($r, $x, $plugin)
     }
     if (isset($x['errlog']) && $plugin === 'cscart' && strpos($r['errlog'], $x['errlog']) === false) {
         $bad[] = 'PHP error log lacks ' . $x['errlog'];
+    }
+    if (isset($x['php_errlog']) && strpos($r['errlog'], $x['php_errlog']) === false) {
+        $bad[] = 'PHP error log lacks ' . $x['php_errlog'];
     }
     if (isset($x['log_line_break_mark'])) {
         // The file log: CS-Cart's PHP error log, OpenCart's log (one write() per entry). The value must be
