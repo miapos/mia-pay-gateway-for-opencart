@@ -468,6 +468,9 @@ function h_cases()
     $c['api_answer_logged_without_payer'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true,
         array('log' => array('API answer: {"paymentId":"' . H_P_VIC . '","orderId":"5","status":"SUCCESS","amount":', '"currency":"MDL","terminalId":"' . H_T_VIC . '"}'),
             'errlog' => '"currency":"MDL","terminalId":"' . H_T_VIC . '"}', 'nowhere' => H_PAYER)));
+    // The same for the callback that pays the order (CS-Cart writes its note on the payment to its event log).
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5) + array('payerName' => H_PAYER, 'payerIban' => H_PAYER . '_IBAN'));
+    $c['paid_api_answer_logged_without_payer'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC, 'nowhere' => H_PAYER)));
     // The same for a payment of this shop's terminal for another order (CS-Cart asks the API about it).
     $s = $base; $s['debug'] = false; $s['api'] = array(H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 6) + array('payerName' => H_PAYER));
     $c['other_order_api_answer_logged_without_payer'] = array($s, h_result(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
@@ -657,6 +660,18 @@ function h_outage_answer_cases()
 }
 
 /**
+ * Returns stopped by a single error while the shop's texts can be read: the MIA POS API does not know the
+ * payment or cannot be reached, the token cannot be read, or completing the order fails on a database or PHP
+ * error. The buyer, who may have paid, gets one answer, the neutral "being processed" message, whole and
+ * identical.
+ */
+function h_exception_answer_cases()
+{
+    return array('r_api_payment_not_found', 'r_api_unreachable', 'r_token_read_fails',
+        'r_database_exception_text_not_shown', 'r_database_plain_text_not_shown', 'r_database_error_text_not_shown');
+}
+
+/**
  * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
@@ -687,12 +702,16 @@ function h_redirect_cases()
     ));
     $s = $base; $s['mia_order'] = false;
     $c['r_order_of_other_payment_method'] = array($s, array('pending', array(), 'checkout', 'error_no_order'));
+    // The API does not know the payment or cannot be reached: the token has matched, so the buyer, who may have
+    // paid, gets the neutral "being processed" message, as on the other errors (h_exception_answer_cases()),
+    // and the order is left to the callback.
+    $apiError = array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('log' => 'could not be checked, order not changed'));
     $s = $base; $s['api'] = array();
-    $c['r_api_payment_not_found'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $c['r_api_payment_not_found'] = array($s, $apiError);
     $s = $base; $s['api'] = array(); $s['status'] = 'paid';
     $c['r_api_payment_not_found_order_paid'] = array($s, array('paid', array(), 'success', null));
     $s = $base; $s['api'] = 'down';
-    $c['r_api_unreachable'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $c['r_api_unreachable'] = array($s, $apiError);
     $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
     $c['r_api_answer_without_status'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5));
@@ -794,6 +813,20 @@ function h_redirect_cases()
         'opencart' => array('pending', array(), 'checkout', 'text_payment_processing', true, $x + array(
             'redirect_url' => 'checkout/checkout', 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL')),
     ));
+    // Of the API answer, the logs (CS-Cart's event log included) keep the identifiers and the fields compared
+    // with the order only, not the data of the payer the API may send: on the return that pays, fails or
+    // re-opens the order, with debug logging on.
+    $payer = array('payerName' => H_PAYER, 'payerIban' => H_PAYER . '_IBAN');
+    $x = array('log' => 'Payment status response: {"paymentId":"' . H_P_VIC . '","orderId":"5","status":"', 'nowhere' => H_PAYER);
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5) + $payer);
+    $c['r_paid_api_answer_logged_without_payer'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, $x));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5) + $payer);
+    $c['r_expired_api_answer_logged_without_payer'] = array($s, array(
+        'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', false, $x),
+        'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', false, $x),
+    ));
+    $s = $base; $s['status'] = 'failed'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5) + $payer);
+    $c['r_pending_api_answer_logged_without_payer'] = array($s, array('pending', array(H_P_VIC), 'checkout', null, false, $x));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
     $c['r_error_after_status_change_success_page'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('no_text' => 'HARNESS',

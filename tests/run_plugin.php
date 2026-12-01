@@ -233,6 +233,7 @@ foreach (array_keys(h_cases()) as $name) {
 
 $neutral = array();
 $outage = array();
+$exception = array();
 foreach (array_keys(h_redirect_cases()) as $name) {
     $e = h_redirect_expect($name, $plugin);
     if ($e === null) {
@@ -266,6 +267,9 @@ foreach (array_keys(h_redirect_cases()) as $name) {
     if (in_array($name, h_outage_answer_cases(), true)) {
         $outage[$name] = $view;
     }
+    if (in_array($name, h_exception_answer_cases(), true)) {
+        $exception[$name] = $view;
+    }
 }
 // The buyer's view of every return whose token does not match is byte-identical.
 $views = array_unique(array_values($neutral));
@@ -275,6 +279,10 @@ h_report(count($neutral) === count(h_neutral_redirect_cases($plugin)) && count($
 $views = array_unique(array_values($outage));
 h_report(count($outage) === count(h_outage_answer_cases()) && count($views) === 1, 'r_outage_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($outage) . ' cases', json_encode($outage));
+// And the view of every return stopped by a single error while the texts can be read, of the API included.
+$views = array_unique(array_values($exception));
+h_report(count($exception) === count(h_exception_answer_cases()) && count($views) === 1, 'r_exception_answers_identical',
+    count($views) . ' distinct answer(s) for ' . count($exception) . ' cases', json_encode($exception));
 
 foreach (array_keys(h_pay_cases()) as $name) {
     $e = h_pay_expect($name, $plugin);
@@ -300,6 +308,6 @@ foreach (array('h_expect' => h_cases(), 'h_redirect_expect' => h_redirect_cases(
 }
 h_report(!$nowhere, 'every_case_runs_for_a_module', $nowhere ? 'not run: ' . implode(', ', $nowhere) : 'yes', '');
 
-printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 2 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 3 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
     $ran['callback'], $ran['return'], $ran['payment']);
 exit($fail ? 1 : 0);
