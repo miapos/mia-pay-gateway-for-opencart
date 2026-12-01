@@ -544,7 +544,7 @@ class ControllerExtensionPaymentMia extends Controller
             $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
-        $this->logIfDebug("Payment status response: " . $this->logText(json_encode($paymentStatus)), 'info');
+        $this->logIfDebug("Payment status response: " . $this->logText($this->paymentSummary($paymentStatus)), 'info');
 
         $status = $this->paymentStatus($paymentStatus);
         if ($status === $this->p_success) {
@@ -1222,8 +1222,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * What the error log keeps of a MIA POS API answer: the identifiers and the fields compared with the order,
-     * as JSON. Any data of the payer the API sends stays out.
+     * What a log keeps of a MIA POS API answer: the identifiers and the fields compared with the order, as
+     * JSON. Any data of the payer the API sends stays out.
      */
     private function paymentSummary($payment)
     {
