@@ -328,7 +328,7 @@ class ControllerExtensionPaymentMia extends Controller
 
             $orderId = (int)$result['orderId'];
             $payId = (string)$result['paymentId'];
-            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId, payId: $payId. Data: " . $this->logText($rawPost));
+            $this->logIfDebug("MIA POS callback signature is valid for order ID: $orderId, payId: $payId. Data: " . $this->logText($this->paymentSummary($result)));
 
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
             if (!$orderInfo) {
@@ -1225,8 +1225,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * What a log keeps of a MIA POS API answer: the identifiers and the fields compared with the order, as
-     * JSON. Any data of the payer the API sends stays out.
+     * What a log keeps of a payment as MIA POS sends it (an API answer or a callback): the identifiers and the
+     * fields compared with the order, as JSON. Any data of the payer stays out.
      */
     private function paymentSummary($payment)
     {
