@@ -91,9 +91,9 @@ class ControllerExtensionPaymentMia extends Controller
                 throw new Exception($this->language->get('error_no_order'));
             }
 
-            // A new payment only for an order that is new or still waits for payment. A paid, shipped or
-            // cancelled order would be set back to pending.
-            if (!$this->isPayable($order_info)) {
+            // A new payment only for an order placed with this payment method that is new or still waits for
+            // payment. A paid, shipped or cancelled order would be set back to pending.
+            if (!$this->isMiaOrder($order_info) || !$this->isPayable($order_info)) {
                 throw new Exception($this->language->get('error_invalid_session'));
             }
 
