@@ -394,7 +394,8 @@ class ControllerExtensionPaymentMia extends Controller
             $this->logIfDebug("MIA POS callback successfully processed for order ID: $orderId, payId: $payId");
             echo 'OK';
         } catch (Throwable $e) {
-            $this->logError("MIA POS callback processing error, MIA POS will retry: " . $this->logText($e->getMessage()));
+            // A log that fails too does not stop the answer: MIA POS retries a 500.
+            $this->logSafely("MIA POS callback processing error, MIA POS will retry: " . $this->logText($e->getMessage()));
             http_response_code(500);
             echo 'Internal server error';
         }
