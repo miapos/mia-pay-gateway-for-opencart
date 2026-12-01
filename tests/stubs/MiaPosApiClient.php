@@ -14,6 +14,14 @@ class MiaPosApiClient
         if ($mode === 'ok') {
             return array('paymentId' => H_P_NEW, 'checkoutPage' => 'https://checkout.invalid/' . H_P_NEW);
         }
+        if ($mode === 'error_echoing_urls') {
+            // A validation answer that quotes the request's URLs, with the return token in them.
+            if (preg_match('/[?&]salt=([0-9a-fA-F]+)/', (string)$paymentData['successUrl'], $m)) {
+                $GLOBALS['H']['start_token'] = $m[1];
+            }
+            throw new Exception("HTTP Error: 400, Response: {\"errorCode\":\"VALIDATION_ERROR\",\"errorMessage\":\"Field 'successUrl' with value '"
+                . $paymentData['successUrl'] . "' failed validation/nField 'failUrl' with value '" . $paymentData['failUrl'] . "' failed validation\"}");
+        }
         if ($mode === 'error_with_details') {
             // What an API error looks like: the URL and the transport error or the API answer.
             throw new Exception('cURL error: HARNESS_API_DETAIL while calling https://ecomm.invalid/ecomm/api/v1/pay');

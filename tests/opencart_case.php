@@ -372,6 +372,10 @@ class H_DB
         if (strpos($sql, 'GET_LOCK') !== false) {
             list($locked, $paidMeanwhile) = h_lock_attempt($GLOBALS['H']);
             $GLOBALS['H']['held'] += $locked;
+            if ($locked && $GLOBALS['H']['lock'] === 'concurrent_cancelled') {
+                // The staff cancelled the order while this request waited for the lock.
+                $GLOBALS['H']['status'] = 7;
+            }
             if ($paidMeanwhile) {
                 // Another request completed the order while this one waited for the lock; a payment that paid
                 // it leaves its success note, as the module writes it.
@@ -493,6 +497,7 @@ function h_finish()
         'marker_first' => h_marker_first($H['history']),
         'new_rows' => $added,
         'cart_users' => array(),
+        'start_token' => isset($H['start_token']) ? $H['start_token'] : '',
         'rebuilds' => 0,
         'recorded' => strpos(json_encode($H['history']), 'mia_payment_id: ' . H_P_NEW) !== false,
         'notify' => array(),

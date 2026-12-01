@@ -76,7 +76,8 @@ function h_customer_notes_clean($r)
  * hold; shown: text the buyer is shown; redirect_url: where the buyer is sent; locks: order lock attempts;
  * released: the order lock was taken and no lock is left held; rebuilds: the order rebuilt from a cart
  * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart); method_loads: payment methods loaded
- * (CS-Cart). Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
+ * (CS-Cart); token_nowhere: the return token of the payment start is in no log, nothing the buyer is shown and
+ * no order history entry. Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
  * statement of a database error (the buyer's e-mail and the token in it) or the buyer's e-mail from a mail error.
  */
 function h_extras_ok($r, $x, $plugin)
@@ -161,6 +162,14 @@ function h_extras_ok($r, $x, $plugin)
     if (isset($x['nowhere']) && strpos($everything, $x['nowhere']) !== false) {
         $bad[] = 'a log, the buyer or the order history gets ' . $x['nowhere'];
     }
+    if (!empty($x['token_nowhere'])) {
+        $token = isset($r['start_token']) ? (string)$r['start_token'] : '';
+        if ($token === '') {
+            $bad[] = 'no return token sent to createPayment';
+        } elseif (stripos($everything, $token) !== false) {
+            $bad[] = 'a log, the buyer or the order history gets the return token';
+        }
+    }
     foreach (array(H_SQL_EMAIL, H_SQL_TOKEN) as $statementValue) {
         if (strpos($everything, $statementValue) !== false) {
             $bad[] = 'a log or the buyer gets the statement of a database error (' . $statementValue . ')';
@@ -234,6 +243,7 @@ foreach (array_keys(h_cases()) as $name) {
 $neutral = array();
 $outage = array();
 $exception = array();
+$allNeutral = array();
 foreach (array_keys(h_redirect_cases()) as $name) {
     $e = h_redirect_expect($name, $plugin);
     if ($e === null) {
@@ -270,6 +280,9 @@ foreach (array_keys(h_redirect_cases()) as $name) {
     if (in_array($name, h_exception_answer_cases(), true)) {
         $exception[$name] = $view;
     }
+    if (in_array($name, h_all_neutral_answer_cases($plugin), true)) {
+        $allNeutral[$name] = $view;
+    }
 }
 // The buyer's view of every return whose token does not match is byte-identical.
 $views = array_unique(array_values($neutral));
@@ -283,6 +296,10 @@ h_report(count($outage) === count(h_outage_answer_cases()) && count($views) === 
 $views = array_unique(array_values($exception));
 h_report(count($exception) === count(h_exception_answer_cases()) && count($views) === 1, 'r_exception_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($exception) . ' cases', json_encode($exception));
+// And across the lists: every return that does not complete the order (OpenCart: an outage too).
+$views = array_unique(array_values($allNeutral));
+h_report(count($allNeutral) === count(h_all_neutral_answer_cases($plugin)) && count($views) === 1, 'r_all_neutral_answers_identical',
+    count($views) . ' distinct answer(s) for ' . count($allNeutral) . ' cases', json_encode($allNeutral));
 
 foreach (array_keys(h_pay_cases()) as $name) {
     $e = h_pay_expect($name, $plugin);
@@ -308,6 +325,6 @@ foreach (array('h_expect' => h_cases(), 'h_redirect_expect' => h_redirect_cases(
 }
 h_report(!$nowhere, 'every_case_runs_for_a_module', $nowhere ? 'not run: ' . implode(', ', $nowhere) : 'yes', '');
 
-printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 3 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 4 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
     $ran['callback'], $ran['return'], $ran['payment']);
 exit($fail ? 1 : 0);
