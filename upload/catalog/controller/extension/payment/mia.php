@@ -768,10 +768,11 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * Sets the order to the failed or the pending status under the order lock, only while it waits for
-     * payment.
+     * payment. An order already in that status is left alone: a repeated callback or a reloaded fail page adds
+     * no second history entry and sends the customer no second mail.
      *
      * @param string $target 'failed' or 'pending'.
-     * @return string 'done', 'not_awaiting' or 'busy' (the lock was not obtained).
+     * @return string 'done', 'unchanged', 'not_awaiting' or 'busy' (the lock was not obtained).
      */
     private function setOrderStatusByPayment($orderId, $target, $payId, $payment, $source)
     {
@@ -782,6 +783,10 @@ class ControllerExtensionPaymentMia extends Controller
             $orderInfo = $this->model_checkout_order->getOrder($orderId);
             if (!$orderInfo || !$this->isAwaitingPayment($orderInfo)) {
                 return 'not_awaiting';
+            }
+            $targetStatusId = $this->config->get($target === 'failed' ? 'payment_mia_order_fail_status_id' : 'payment_mia_order_pending_status_id');
+            if ((string)$orderInfo['order_status_id'] === (string)$targetStatusId) {
+                return 'unchanged';
             }
             if ($target === 'failed') {
                 $this->processPaymentFailure($orderId, $payId, $payment, $source);
