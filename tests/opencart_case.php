@@ -336,6 +336,13 @@ class H_DB
     public function query($sql)
     {
         h_outage(strpos($sql, 'GET_LOCK') !== false || strpos($sql, 'RELEASE_LOCK') !== false);
+        if ($GLOBALS['H']['db_error'] === 'down_at_token' && strpos($sql, "LIKE 'mia_payment_id: %'") !== false) {
+            // Scenario db_error down_at_token: the connection is lost at the return's token read (then as down).
+            $GLOBALS['H']['db_error'] = 'down';
+            $GLOBALS['H']['outage'] = true;
+            $GLOBALS['H']['held'] = 0;
+            h_outage();
+        }
         if ($GLOBALS['H']['db_error'] === 'token_read' && strpos($sql, "LIKE 'mia_payment_id: %'") !== false) {
             // Scenario db_error token_read: the payments started for the order (with their tokens) cannot be read.
             $GLOBALS['H']['db_error'] = null;

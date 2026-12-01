@@ -173,7 +173,8 @@ function h_token($i)
  * started payment (payment start), the TypeError from the status change; OpenCart: all from the first order
  * history entry. token_read, the database fails reading the return token. down, persistent: from that same
  * point on the database stays down and every later call fails ('down': the connection is lost, and MySQL drops
- * the named locks with it; 'persistent': the tables fail, the named locks still work). 'log_fails': the shop's
+ * the named locks with it; 'persistent': the tables fail, the named locks still work). down_at_token: down
+ * from the return's token read on. 'log_fails': the shop's
  * log (CS-Cart its database log, OpenCart its log file) fails for every entry, or, a number, for every entry
  * after that many.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
@@ -717,6 +718,32 @@ function h_redirect_cases()
             $x + array('log' => 'could not be checked: HARNESS_SQL_DETAIL Too many connections (1040) (SQL statement not logged)')),
         'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true,
             $x + array('locks' => 0, 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL Too many connections Error No: 1040 (SQL statement not logged)')),
+    ));
+    // The database goes down while the return completes the order, after the order lock is taken, and stays
+    // down (db_error down and persistent): the order cannot be read again, so the buyer is sent to the checkout
+    // with the payment verification error, nothing shows or logs the statement, no lock is left held, and the
+    // order is left to the callback. CS-Cart reads its texts and writes its log through the database as well:
+    // the buyer gets the English text, the entries go to the PHP error log.
+    foreach (array('down', 'persistent') as $kind) {
+        $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
+        $x = array('no_text' => 'HARNESS', 'released' => true, 'marker' => '');
+        $c['r_database_' . $kind . '_redirect_with_notice'] = array($s, array(
+            'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Payment verification failed. Please contact support.', true, $x + array(
+                'redirect_url' => 'checkout.checkout', 'php_errlog' => 'the return for order ID 5 failed, order left to the callback: HARNESS_SQL_DETAIL')),
+            'opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true, $x + array(
+                'redirect_url' => 'checkout/checkout', 'new_rows' => 0, 'log' => 'the return for order ID 5 failed, order left to the callback: Error: HARNESS_SQL_DETAIL')),
+        ));
+    }
+    // The database is down when the buyer returns (from the token read on), with debug logging on: the answer
+    // of a token that cannot be checked, nothing about the order is read. CS-Cart: the English text, and the
+    // debug entry on the token, which its log cannot take, goes to the PHP error log as a log failure.
+    $s = $base; $s['db_error'] = 'down_at_token'; $s['debug'] = true;
+    $x = array('no_text' => 'HARNESS', 'locks' => 0);
+    $c['r_database_down_at_token_debug_on'] = array($s, array(
+        'cscart' => array('pending', array(), 'checkout', 'Your payment is being processed. The order status will be updated shortly.', true, $x + array(
+            'redirect_url' => 'checkout.checkout', 'php_errlog' => 'could not be checked: HARNESS_SQL_DETAIL')),
+        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', true, $x + array(
+            'redirect_url' => 'checkout/checkout', 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL')),
     ));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
