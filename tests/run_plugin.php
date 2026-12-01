@@ -226,6 +226,8 @@ foreach (array_keys(h_cases()) as $name) {
 }
 
 $neutral = array();
+$outage = array();
+list($outageRef, $outageCases, $outageFields) = h_outage_answer_check($plugin);
 foreach (array_keys(h_redirect_cases()) as $name) {
     $e = h_redirect_expect($name, $plugin);
     if ($e === null) {
@@ -255,11 +257,18 @@ foreach (array_keys(h_redirect_cases()) as $name) {
     if (in_array($name, h_neutral_redirect_cases($plugin), true)) {
         $neutral[$name] = json_encode(array($r['code'], $r['body'], $r['page'], $r['notify'], $r['notify_types'], $r['lang_params'], $r['error_key'], $r['redirect_url']));
     }
+    if ($name === $outageRef || in_array($name, $outageCases, true)) {
+        $outage[$name] = json_encode(array_intersect_key($r, array_flip($outageFields)));
+    }
 }
 // The buyer's view of every return whose token does not match is byte-identical.
 $views = array_unique(array_values($neutral));
 h_report(count($neutral) === count(h_neutral_redirect_cases($plugin)) && count($views) === 1, 'r_neutral_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($neutral) . ' cases', json_encode($neutral));
+// A return stopped by a database outage gets the answer of a token that does not match (see h_outage_answer_check()).
+$views = array_unique(array_values($outage));
+h_report(count($outage) === count($outageCases) + 1 && count($views) === 1, 'r_outage_answer_same_as_token_mismatch',
+    count($views) . ' distinct answer(s) for ' . count($outage) . ' cases', json_encode($outage));
 
 foreach (array_keys(h_pay_cases()) as $name) {
     $e = h_pay_expect($name, $plugin);
@@ -285,6 +294,6 @@ foreach (array('h_expect' => h_cases(), 'h_redirect_expect' => h_redirect_cases(
 }
 h_report(!$nowhere, 'every_case_runs_for_a_module', $nowhere ? 'not run: ' . implode(', ', $nowhere) : 'yes', '');
 
-printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 1 neutral + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 2 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
     $ran['callback'], $ran['return'], $ran['payment']);
 exit($fail ? 1 : 0);

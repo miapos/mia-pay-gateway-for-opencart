@@ -611,6 +611,21 @@ function h_neutral_redirect_cases($plugin)
 }
 
 /**
+ * A return stopped by a database outage after its token matched, against the answer of a token that does not
+ * match, given by a token that cannot be checked during the same outage (so the texts come from the same
+ * fallback): [that case, the outage cases, the fields of the answer that must be identical]. CS-Cart: the
+ * whole answer. OpenCart answers a token that does not match with "invalid session, please try again", which
+ * could send a buyer who has paid to pay again: its outage answer is the "being processed" message (each case
+ * checks it) on the same page, so the message key is left out of the comparison.
+ */
+function h_outage_answer_check($plugin)
+{
+    $fields = array('code', 'body', 'page', 'notify', 'notify_types', 'lang_params', 'error_key', 'redirect_url');
+    return array('r_database_down_at_token_debug_on', array('r_database_down_redirect_with_notice', 'r_database_persistent_redirect_with_notice'),
+        $plugin === 'cscart' ? $fields : array_values(array_diff($fields, array('error_key'))));
+}
+
+/**
  * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
@@ -721,16 +736,17 @@ function h_redirect_cases()
     ));
     // The database goes down while the return completes the order, after the order lock is taken, and stays
     // down (db_error down and persistent): the order cannot be read again, so the buyer is sent to the checkout
-    // with the payment verification error, nothing shows or logs the statement, no lock is left held, and the
-    // order is left to the callback. CS-Cart reads its texts and writes its log through the database as well:
-    // the buyer gets the English text, the entries go to the PHP error log.
+    // with the neutral "being processed" message, as for a token that does not match (no error: a buyer who
+    // has paid may pay again; see h_outage_answer_check()), nothing shows or logs the statement, no lock is left
+    // held, and the order is left to the callback. CS-Cart reads its texts and writes its log through the
+    // database as well: the buyer gets the English text, the entries go to the PHP error log.
     foreach (array('down', 'persistent') as $kind) {
         $s = $base; $s['db_error'] = $kind; $s['debug'] = false;
         $x = array('no_text' => 'HARNESS', 'released' => true, 'marker' => '');
         $c['r_database_' . $kind . '_redirect_with_notice'] = array($s, array(
-            'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Payment verification failed. Please contact support.', true, $x + array(
+            'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Your payment is being processed. The order status will be updated shortly.', true, $x + array(
                 'redirect_url' => 'checkout.checkout', 'php_errlog' => 'the return for order ID 5 failed, order left to the callback: HARNESS_SQL_DETAIL')),
-            'opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true, $x + array(
+            'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, $x + array(
                 'redirect_url' => 'checkout/checkout', 'new_rows' => 0, 'log' => 'the return for order ID 5 failed, order left to the callback: Error: HARNESS_SQL_DETAIL')),
         ));
     }
