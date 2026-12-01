@@ -24,6 +24,9 @@ class ControllerExtensionPaymentMia extends Controller
     // A cached key younger than this is not fetched again when a signature does not match it, so forged
     // callbacks cannot make the shop call the API on every request.
     const PUBLIC_KEY_MIN_AGE = 300;
+    // Seconds after a failed key fetch before the key is fetched again, so a flood of callbacks while the key
+    // is not cached does not turn into a flood of API calls.
+    const PUBLIC_KEY_RETRY_SECONDS = 60;
 
     public function __construct($registry)
     {
@@ -1003,9 +1006,10 @@ class ControllerExtensionPaymentMia extends Controller
      * Verifies the callback signature with the MIA POS public key kept in the shop's cache. The key is
      * fetched when there is none or it is older than PUBLIC_KEY_TTL, and once more when the signature does not
      * match a key older than PUBLIC_KEY_MIN_AGE (MIA POS may have changed the key). The shop's cache may drop
-     * the key sooner (OpenCart 3 keeps cache entries for an hour by default); it is then fetched again.
+     * the key sooner (OpenCart 3 keeps cache entries for an hour by default); it is then fetched again. After a
+     * failed fetch, the key is not fetched again for PUBLIC_KEY_RETRY_SECONDS.
      *
-     * @throws Exception When the key cannot be fetched or parsed.
+     * @throws Exception When the key cannot be fetched or parsed, or a fetch failed a moment ago.
      */
     private function verifySignature($sdk, $resultStr, $signature)
     {
@@ -1028,9 +1032,21 @@ class ControllerExtensionPaymentMia extends Controller
             }
         }
 
-        $publicKey = $sdk->getPublicKey();
-        // Throws when the key cannot be parsed, so a broken key is never kept.
-        $verified = $sdk->verifySignatureWithKey($resultStr, $signature, $publicKey);
+        // Its own name: OpenCart's file cache finds an entry by its name followed by a dot, so a name that
+        // starts with the key's name and a dot would be taken for the key.
+        $failedKey = 'mia_pos_public_key_failed.' . md5((string)$this->config->get('payment_mia_base_url'));
+        $failedAt = $this->cache->get($failedKey);
+        if (is_numeric($failedAt) && $now - (int)$failedAt < self::PUBLIC_KEY_RETRY_SECONDS) {
+            throw new Exception('the MIA POS public key could not be fetched a moment ago, not fetched again yet');
+        }
+        try {
+            $publicKey = $sdk->getPublicKey();
+            // Throws when the key cannot be parsed, so a broken key is never kept.
+            $verified = $sdk->verifySignatureWithKey($resultStr, $signature, $publicKey);
+        } catch (Exception $e) {
+            $this->cache->set($failedKey, $now);
+            throw $e;
+        }
         $this->cache->set($cacheKey, ['key' => $publicKey, 'fetched_at' => $now]);
         return $verified;
     }
