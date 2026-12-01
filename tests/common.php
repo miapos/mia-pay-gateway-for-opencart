@@ -1,0 +1,733 @@
+<?php
+// Scenarios and helpers of the MIA POS plugin tests, the same file in the CS-Cart and the OpenCart module.
+// PHP 7.2 or newer. Synthetic keys and data only: the RSA keys are generated for each run (run.sh) in the
+// directory H_KEYS_DIR names, and nothing reaches a network.
+
+define('H_T_VIC', 'TVIC0001');
+define('H_T_ATT', 'TATT0002');
+define('H_P_VIC', '11111111-1111-4111-8111-111111111111');
+define('H_P_ATT', '22222222-2222-4222-8222-222222222222');
+define('H_P_OLD', '33333333-3333-4333-8333-333333333333');
+define('H_P_UNK', '44444444-4444-4444-8444-444444444444');
+define('H_P_NEW', '55555555-5555-4555-8555-555555555555');
+define('H_DATE', '2026-11-30T10:00:00');
+
+function h_keys($which = '')
+{
+    static $keys = array();
+    if (isset($keys[$which])) {
+        return $keys[$which];
+    }
+    $dir = (string)getenv('H_KEYS_DIR');
+    if ($dir === '' || !is_file($dir . '/' . $which . 'private.pem')) {
+        fwrite(STDERR, "No test keys: run the tests with tests/run.sh, which generates them\n");
+        exit(2);
+    }
+    $priv = file_get_contents($dir . '/' . $which . 'private.pem');
+    $pub = file_get_contents($dir . '/' . $which . 'public.pem');
+    $b64 = preg_replace('/-----[A-Z ]+-----|\s+/', '', $pub);
+    $keys[$which] = array('priv' => $priv, 'pub' => $pub, 'pub_b64' => $b64);
+    return $keys[$which];
+}
+
+/** Public key cache entry as the plugins keep it: 'right' (MIA POS key) or 'other' (a key MIA POS no longer uses). */
+function h_cache_entry($spec)
+{
+    $k = h_keys($spec['which'] === 'other' ? 'other_' : '');
+    return array('key' => $k['pub_b64'], 'fetched_at' => time() - $spec['age']);
+}
+
+/** String ecomm-svc signs: non-null fields sorted by name (TreeMap), values only, joined with ';'. */
+function h_ecomm_sign_string(array $result)
+{
+    $r = array();
+    foreach ($result as $k => $v) {
+        if ($v !== null) {
+            $r[$k] = $v;
+        }
+    }
+    ksort($r, SORT_STRING);
+    $parts = array();
+    foreach ($r as $k => $v) {
+        $parts[] = $k === 'amount' ? number_format((float)$v, 2, '.', '') : (string)$v;
+    }
+    return implode(';', $parts);
+}
+
+function h_sign(array $result)
+{
+    $k = h_keys();
+    $pkey = openssl_pkey_get_private($k['priv']);
+    openssl_sign(h_ecomm_sign_string($result), $sig, $pkey, OPENSSL_ALGO_SHA256);
+    return base64_encode($sig);
+}
+
+function h_result($payId, $status, $amount, $terminal, $orderId)
+{
+    return array(
+        'terminalId' => $terminal,
+        'orderId' => (string)$orderId,
+        'paymentId' => $payId,
+        'status' => $status,
+        'amount' => $amount,
+        'currency' => 'MDL',
+        'paymentType' => 'qr',
+        'paymentDate' => H_DATE,
+    );
+}
+
+/** What GET /ecomm/api/v1/payment/{id} answers. */
+function h_api($payId, $status, $amount, $terminal, $orderId)
+{
+    $r = h_result($payId, $status, $amount, $terminal, $orderId);
+    $r['checkoutPage'] = 'https://checkout.invalid/' . $payId;
+    return $r;
+}
+
+/** The forged pair: G is the attacker's genuine (signed) result, F the forged body for the victim's order. */
+function h_forgery($kind)
+{
+    // The attacker creates its own payment (own terminal, 1 MDL) with a crafted free-text orderId.
+    $crafted = '5;2026-11-30T09:00:00;' . H_P_VIC . ';qr;SUCCESS';
+    $g = h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, $crafted);
+    $f = array(
+        'amount' => 1.00,
+        'currency' => 'MDL',
+        'orderId' => '5',
+        'paymentDate' => '2026-11-30T09:00:00',
+        'paymentId' => H_P_VIC,
+        'paymentType' => 'qr',
+        'status' => 'SUCCESS',
+    );
+    if ($kind === 'semicolon') {
+        $f['swiftMessageId'] = H_DATE . ';' . H_P_ATT . ';qr;SUCCESS;' . H_T_ATT;
+    } else {
+        $f['sx1'] = H_DATE;
+        $f['sx2'] = H_P_ATT;
+        $f['sx3'] = 'qr';
+        $f['sx4'] = 'SUCCESS';
+        $f['sx5'] = H_T_ATT;
+    }
+    return array($g, $f);
+}
+
+/** Return token saved with the i-th payment started for order 5 (oldest first). */
+function h_token($i)
+{
+    return md5('harness-token-' . $i);
+}
+
+/**
+ * Plugin callback scenarios. State uses neutral statuses (pending, paid, failed, cancelled); each runner maps
+ * them. 'payments' lists the payments started for order 5, oldest first (the last one is the stored/current
+ * one). 'lock': ok | busy (GET_LOCK returns 0) | concurrent_paid (another request completes the order while
+ * this one waits for the lock) | busy_after_first | paid_on_second (the same for the second lock only);
+ * 'concurrent_payer': the payment that request paid the order with (recorded as the plugin records the
+ * paying payment: CS-Cart the transaction id of the order, OpenCart a staff note in the order history).
+ * 'paid_by': the payment recorded as the one that paid the order before the scenario starts; a paid order
+ * without it was marked paid by hand, by another payment method or before the plugin recorded its payer.
+ * 'mia_order': false when order 5 was placed with another payment method. 'throw_after_status': the shop
+ * changes the status and then fails (a mail that cannot be sent). 'debug': the plugin's debug log (default
+ * on). 'method': CS-Cart, the order was placed with a second payment method of the same terminal, with
+ * other_settings or same_settings for the API. 'guest': the buyer has no account. 'buyer_comments': order
+ * history entries sent to the customer that another extension or the staff wrote (OpenCart).
+ * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
+ * optional extras, see h_extras_ok()).
+ */
+function h_cases()
+{
+    $vic = h_result(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5);
+    // P_UNK is a real payment of this shop's terminal, but for another order (6).
+    $okApi = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 6));
+    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true);
+
+    $c = array();
+    // The paying payment is recorded before (CS-Cart) or with (OpenCart) the status change.
+    $c['genuine_success'] = array($base, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC, 'marker_first' => true)));
+    $att = h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, 5);
+    $c['other_merchant_genuine_callback'] = array($base, $att, null, array(400, 'pending', array()));
+    $unk = h_result(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5);
+    $c['own_terminal_payment_of_other_order'] = array($base, $unk, null, array('opencart' => array(400, 'pending', array()), 'cscart' => array(200, 'pending', array(H_P_UNK))));
+    list($g, $f) = h_forgery('semicolon');
+    $c['forgery_semicolon_resplit'] = array($base, $f, $g, array(400, 'pending', array()));
+    list($g, $f) = h_forgery('extra');
+    $c['forgery_extra_fields'] = array($base, $f, $g, array(400, 'pending', array()));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $c['api_not_finished_yet'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
+    $c['api_answer_without_status'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = array();
+    $c['api_payment_not_found'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'FAILED', 150.75, H_T_VIC, 5));
+    $c['api_final_failed'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
+    $c['api_other_amount'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); $a['currency'] = 'EUR'; $s['api'] = array(H_P_VIC => $a);
+    $c['api_other_currency'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_ATT, 5));
+    $c['api_other_terminal'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 6));
+    $c['api_other_order'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    $s = $base; $s['api'] = 'down';
+    $c['api_unreachable'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    $s = $base; $s['fail_update'] = true;
+    $c['order_update_fails'] = array($s, $vic, null, array(500, 'pending', array(H_P_VIC)));
+    $s = $base; $s['lock'] = 'busy';
+    $c['order_lock_busy'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
+    // Another request marked the order paid while this one waited for the lock, recording no MIA POS payment
+    // (by hand, for one): this confirmed payment is a possible double payment.
+    $s = $base; $s['lock'] = 'concurrent_paid';
+    $c['concurrent_request_paid_it'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', null, true));
+    $exp = h_result(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5);
+    $c['current_payment_expired'] = array($base, $exp, null, array(200, 'failed', array()));
+    $s = $base; $s['lock'] = 'busy';
+    $c['current_payment_expired_lock_busy'] = array($s, $exp, null, array(503, 'pending', array()));
+    $s = $base; $s['lock'] = 'concurrent_paid';
+    $c['current_payment_expired_after_concurrent_paid'] = array($s, $exp, null, array(200, 'paid', array(), null, null, true));
+    $attExp = h_result(H_P_ATT, 'EXPIRED', 1.00, H_T_ATT, 5);
+    $c['other_merchant_expired'] = array($base, $attExp, null, array(400, 'pending', array()));
+    $s = $base; $s['payments'] = array();
+    $c['order_without_mia_payment'] = array($s, $vic, null, array(400, 'pending', array()));
+    $s = $base; $s['mia_order'] = false;
+    $c['order_of_other_payment_method'] = array($s, $vic, null, array(400, 'pending', array()));
+    // An order marked paid by the staff (or by another method, or before this version) with no MIA POS
+    // payment recorded: a SUCCESS the API confirms is a possible double payment, one note, an error in the log.
+    $s = $base; $s['status'] = 'paid'; $s['debug'] = false;
+    $c['order_marked_paid_by_hand_success'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC),
+        'payment ' . H_P_VIC . ' received but not applied (order already marked paid, no MIA POS payment recorded as paying it, possible double payment)', null, true,
+        array('notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
+    $c['bad_signature'] = array($base, $vic, $exp, array(400, 'pending', array(), null, null, false, array('log' => 'invalid signature')));
+    // Unknown order: a foreign terminal or an unverified body is refused before the order is looked up (no 404).
+    $c['unknown_order_foreign_terminal'] = array($base, h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, 999), null, array(400, 'pending', array()));
+    $c['unknown_order_own_terminal_bad_signature'] = array($base, h_result(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 999), $exp, array(400, 'pending', array()));
+
+    // Earlier payment of the same order (the buyer started paying again).
+    $old = h_result(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5);
+    $twoApi = array(
+        H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5),
+        H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5),
+    );
+    $two = array('status' => 'pending', 'payments' => array(H_P_OLD, H_P_VIC), 'api' => $twoApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true);
+    // The earlier payment pays the order and is recorded as its payer; CS-Cart keeps the latest started payment.
+    $c['earlier_payment_success'] = array($two, $old, null, array(
+        'opencart' => array(200, 'paid', array(H_P_OLD), null, null, false, array('marker' => H_P_OLD, 'marker_first' => true)),
+        'cscart' => array(200, 'paid', array(H_P_OLD), null, H_P_VIC, false, array('marker' => H_P_OLD, 'marker_first' => true)),
+    ));
+    $oldExp = h_result(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5);
+    $s = $two; $s['api'][H_P_OLD] = h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5);
+    $c['earlier_payment_expired'] = array($s, $oldExp, null, array('opencart' => array(200, 'pending', array()), 'cscart' => array(200, 'pending', array(H_P_OLD), null, H_P_VIC)));
+    $s = $two; $s['status'] = 'paid'; $s['debug'] = false;
+    $c['earlier_payment_success_order_paid'] = array($s, $old, null, array(
+        'opencart' => array(200, 'paid', array(H_P_OLD), 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', null, true, array('errlog' => 'possible double payment')),
+        'cscart' => array(200, 'paid', array(H_P_OLD), 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', H_P_VIC, true, array('errlog' => 'possible double payment')),
+    ));
+    $s = $two; $s['status'] = 'paid'; $s['lock'] = 'busy_after_first';
+    $c['earlier_payment_order_paid_note_lock_busy'] = array($s, $old, null, array(503, 'paid', array(H_P_OLD), null, null, true, array('no_note' => true, 'log' => 'note not added yet')));
+    $s = $two; $s['api'] = 'down';
+    $c['earlier_payment_api_unreachable'] = array($s, $old, null, array(503, 'pending', array(H_P_OLD)));
+    $s = $two; $s['api'][H_P_OLD] = h_api(H_P_OLD, 'PENDING', 150.75, H_T_VIC, 5);
+    $c['earlier_payment_api_not_finished_yet'] = array($s, $old, null, array(503, 'pending', array(H_P_OLD)));
+    $s = $two; $s['api'][H_P_OLD] = h_api(H_P_OLD, 'SUCCESS', 1.00, H_T_VIC, 5);
+    $c['earlier_payment_api_other_amount'] = array($s, $old, null, array(200, 'pending', array(H_P_OLD)));
+    $s = $two; $s['lock'] = 'busy';
+    $c['earlier_payment_lock_busy'] = array($s, $old, null, array(503, 'pending', array(H_P_OLD)));
+    $c['signature_not_a_string'] = array($base, $vic, 'array', array(400, 'pending', array()));
+    $s = $base; $s['key_down'] = true;
+    $c['public_key_unavailable'] = array($s, $vic, null, array(503, 'pending', array()));
+    // An order history note that quotes a payment id (e.g. an API error message) is not a started payment.
+    $s = $base; $s['junk_history'] = 'Payment attempt failed: mia_payment_id: ' . H_P_UNK . ', redirect_salt: ' . h_token(9);
+    $c['history_note_quotes_payment_id'] = array($s, $unk, null, array('opencart' => array(400, 'pending', array()), 'cscart' => array(200, 'pending', array(H_P_UNK))));
+    $c['genuine_success_after_error_note'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC)));
+    // The raw body is logged before it is checked: control characters replaced, length bounded.
+    $s = $base; $s['raw_body'] = '{"result":{"orderId":"5","note":"' . str_repeat('A', 5000) . "\n\r\x1b[31m\x00" . '"}}';
+    $c['log_of_long_body_with_control_chars'] = array($s, $vic, null, array(400, 'pending', array()));
+
+    // Extras (index 6): key_calls = getPublicKey calls, no_log = text no log line may contain,
+    // log = text a log line must contain, cache = key the cache holds afterwards.
+    // 1. The six fields every result carries must be present and not empty (genuinely signed without them).
+    $r = $vic; unset($r['currency']);
+    $c['missing_currency_signed'] = array($base, $r, null, array(400, 'pending', array()));
+    $r = $vic; $r['currency'] = '';
+    $c['empty_currency_signed'] = array($base, $r, null, array(400, 'pending', array()));
+    $r = $vic; $r['amount'] = null;
+    $c['null_amount_signed'] = array($base, $r, null, array(400, 'pending', array()));
+    // 3. A confirmed payment that cannot be applied: staff note, order status unchanged, 200.
+    $s = $base; $s['status'] = 'cancelled';
+    $c['cancelled_order_paid'] = array($s, $vic, null, array(200, 'cancelled', array(H_P_VIC), 'received but not applied (order does not wait for payment)', null, true, array('log' => 'received but not applied')));
+    $s = $base; $s['status'] = 'cancelled'; $s['debug'] = false;
+    $c['cancelled_order_paid_debug_off'] = array($s, $vic, null, array(200, 'cancelled', array(H_P_VIC), 'received but not applied', null, true, array('log' => 'received but not applied', 'errlog' => 'received but not applied')));
+    $s = $base; $s['status'] = 'cancelled'; $s['notes'] = array('MIA POS: payment ' . H_P_VIC . ' received but not applied (order does not wait for payment) - check manually');
+    $c['cancelled_order_paid_note_once'] = array($s, $vic, null, array(200, 'cancelled', array(H_P_VIC), null, null, true, array('notes_count' => 1, 'no_log' => 'received but not applied')));
+    // The order becomes paid between the completion attempt and the note: the stored payment id cannot tell
+    // whether this payment paid it, so the note is still added (a note too many, not a silent double payment).
+    $s = $base; $s['status'] = 'cancelled'; $s['lock'] = 'paid_on_second';
+    $c['cancelled_order_paid_concurrently_before_note'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), 'received but not applied (order does not wait for payment)', null, true, array('log' => 'received but not applied')));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5)); $s['lock'] = 'paid_on_second';
+    $c['amount_mismatch_order_paid_meanwhile'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true, array('log' => 'received but not applied')));
+    $s = $base; $s['status'] = 'cancelled'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $c['cancelled_order_api_not_finished'] = array($s, $vic, null, array(503, 'cancelled', array(H_P_VIC), null, null, true));
+    $s = $base; $s['status'] = 'cancelled'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5));
+    $c['cancelled_order_api_expired'] = array($s, $vic, null, array(200, 'cancelled', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    $s = $base; $s['status'] = 'cancelled';
+    $c['cancelled_order_expired_callback'] = array($s, $exp, null, array(200, 'cancelled', array(), null, null, true, array('no_note' => true)));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
+    $c['amount_mismatch_note'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true));
+    // A shipped order is paid (OpenCart: the shop's processing statuses; CS-Cart: fn_get_order_paid_statuses()).
+    // No MIA POS payment is recorded as paying it: once the API confirms this payment, a possible double payment.
+    $s = $base; $s['status'] = 'shipped';
+    $c['shipped_order_success_callback'] = array($s, $vic, null, array(200, 'shipped', array(H_P_VIC), 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', null, true, array('notes_count' => 1)));
+    // The note is added under the order lock: when another request holds it, no note yet and 503 (MIA POS retries).
+    $s = $base; $s['status'] = 'cancelled'; $s['lock'] = 'busy_after_first';
+    $c['cancelled_order_note_lock_busy'] = array($s, $vic, null, array(503, 'cancelled', array(H_P_VIC), null, null, true, array('no_note' => true, 'log' => 'note not added yet')));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5)); $s['lock'] = 'busy_after_first';
+    $c['amount_mismatch_note_lock_busy'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC), null, null, true, array('no_note' => true, 'log' => 'note not added yet')));
+    // A SUCCESS of another payment of an order that a MIA POS payment has paid: once the API
+    // confirms it, one staff note on a possible double payment; the order is not changed.
+    $twoPaid = $two; $twoPaid['status'] = 'paid'; $twoPaid['api'][H_P_VIC] = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5);
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD;
+    $c['current_payment_success_order_paid_by_earlier'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), 'payment ' . H_P_VIC . ' received but not applied (order already paid by payment ' . H_P_OLD . ', possible double payment)', null, true, array('log' => 'received but not applied')));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['paid_note_legacy'] = true;
+    $c['current_payment_success_order_paid_by_earlier_old_note'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), 'order already paid by payment ' . H_P_OLD . ', possible double payment', null, true));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['notes'] = array('MIA POS: payment ' . H_P_VIC . ' received but not applied (order already paid by payment ' . H_P_OLD . ', possible double payment) - check manually');
+    $c['double_payment_note_once'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, true, array('notes_count' => 1, 'no_log' => 'received but not applied')));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['api'] = 'down';
+    $c['double_payment_api_unreachable'] = array($s, $vic, null, array(503, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['api'][H_P_VIC] = h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5);
+    $c['double_payment_api_not_finished'] = array($s, $vic, null, array(503, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['api'][H_P_VIC] = h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5);
+    $c['double_payment_api_expired'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD; $s['lock'] = 'busy';
+    // Both plugins take the order lock to complete the order first: the double payment is found there.
+    $c['double_payment_note_lock_busy'] = array($s, $vic, null, array(503, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true, 'log' => 'being updated by another request')));
+    // The current payment paid the order: a repeated SUCCESS is confirmed with the API (no decision from a
+    // read outside the order lock) and changes nothing.
+    $s = $twoPaid; $s['paid_by'] = H_P_VIC;
+    $c['current_payment_success_repeat_after_it_paid'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    // The earlier payment paid the order; its own callback is no double payment.
+    $s = $twoPaid; $s['paid_by'] = H_P_OLD;
+    $c['earlier_payment_callback_after_it_paid'] = array($s, $old, null, array(200, 'paid', array(H_P_OLD), null, null, true, array('no_note' => true)));
+    // The reverse: the current payment paid the order, which is shipped by now, and the earlier one pays too.
+    $s = $two; $s['status'] = 'shipped'; $s['paid_by'] = H_P_VIC;
+    $c['earlier_payment_success_order_shipped'] = array($s, $old, null, array(200, 'shipped', array(H_P_OLD), 'order already paid by payment ' . H_P_VIC . ', possible double payment', null, true));
+    // 2. Every refusal before the signature is verified has the same answer (see h_presignature_cases()).
+    $s = $base; $s['raw_body'] = 'not json';
+    $c['invalid_json_refused'] = array($s, $vic, null, array(400, 'pending', array()));
+    $s = $base; $s['raw_body'] = '{"result":{"orderId":"5","status":"SUCCESS"},"signature":"x"}';
+    $c['bad_structure_refused'] = array($s, $vic, null, array(400, 'pending', array()));
+
+    // 6. Public key cache.
+    $c['key_fetched_and_cached'] = array($base, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('key_calls' => 1, 'cache' => 'right')));
+    $s = $base; $s['key_cache'] = array('which' => 'right', 'age' => 60);
+    $c['key_from_cache'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('key_calls' => 0, 'cache' => 'right')));
+    $s = $base; $s['key_cache'] = array('which' => 'right', 'age' => 90000);
+    $c['key_cache_expired'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('key_calls' => 1, 'cache' => 'right')));
+    $s = $base; $s['key_cache'] = array('which' => 'other', 'age' => 3600);
+    $c['key_changed_refetched_once'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('key_calls' => 1, 'cache' => 'right')));
+    $s = $base; $s['key_cache'] = array('which' => 'other', 'age' => 60);
+    $c['key_young_not_refetched'] = array($s, $vic, null, array(400, 'pending', array(), null, null, false, array('key_calls' => 0, 'cache' => 'other')));
+    $s = $base; $s['key_cache'] = array('which' => 'right', 'age' => 3600);
+    $c['bad_signature_refetches_once'] = array($s, $vic, $exp, array(400, 'pending', array(), null, null, false, array('key_calls' => 1, 'cache' => 'right')));
+    $s = $base; $s['key_cache'] = array('which' => 'right', 'age' => 60);
+    $c['bad_signature_young_key_no_fetch'] = array($s, $vic, $exp, array(400, 'pending', array(), null, null, false, array('key_calls' => 0)));
+    // 7. Nothing of an unverified body reaches the log.
+    $r = $vic; $r['paymentDate'] = 'HARNESS_MARK_DATE';
+    $c['unverified_value_not_logged'] = array($base, $r, $vic, array(400, 'pending', array(), null, null, false, array('no_log' => 'HARNESS_MARK', 'log' => 'bytes, sha256')));
+    $r = $vic; $r['HARNESS_MARK_FIELD'] = 'HARNESS_MARK_VALUE';
+    $c['unsigned_field_name_not_logged'] = array($base, $r, null, array(400, 'pending', array(), null, null, false, array('no_log' => 'HARNESS_MARK')));
+    // 9. An order already in the target status is not changed again: no second history entry, no second mail.
+    $s = $base; $s['status'] = 'failed';
+    $c['expired_callback_order_already_failed'] = array($s, $exp, null, array(200, 'failed', array(), null, null, true, array('new_rows' => 0)));
+    $s = $base;
+    $c['pending_callback_order_already_pending'] = array($s, h_result(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5), null, array(200, 'pending', array(), null, null, true, array('new_rows' => 0)));
+
+    // Extras: errlog = text the PHP error log must hold (CS-Cart, written whatever the log settings).
+    // 1. Two genuine SUCCESS callbacks of one order arrive in parallel (the buyer paid two QRs). The one that
+    // takes the order lock first pays the order (genuine_success, earlier_payment_success); the other one waited
+    // on the lock meanwhile and finds the order paid by the other payment: the order is not changed again, one
+    // staff note on a possible double payment, an error in the log.
+    $twoOk = $two; $twoOk['api'][H_P_VIC] = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5);
+    $s = $twoOk; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_OLD; $s['debug'] = false;
+    $c['parallel_success_current_after_earlier_paid'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC),
+        'payment ' . H_P_VIC . ' received but not applied (order already paid by payment ' . H_P_OLD . ', possible double payment)', null, true,
+        array('notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
+    $s = $twoOk; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC; $s['debug'] = false;
+    $c['parallel_success_earlier_after_current_paid'] = array($s, $old, null, array(
+        'opencart' => array(200, 'paid', array(H_P_OLD), 'payment ' . H_P_OLD . ' received but not applied (order already paid by payment ' . H_P_VIC . ', possible double payment)', null, true,
+            array('notes_count' => 1, 'log' => 'possible double payment')),
+        'cscart' => array(200, 'paid', array(H_P_OLD), 'payment ' . H_P_OLD . ' received but not applied (order already paid by payment ' . H_P_VIC . ', possible double payment)', H_P_VIC, true,
+            array('notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')),
+    ));
+    // The same payment twice in parallel (MIA POS sent the callback again): the second request finds the order
+    // paid by this payment and changes nothing, no note.
+    $s = $base; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC;
+    $c['parallel_success_same_payment'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true)));
+    $s = $twoOk; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_OLD;
+    $c['parallel_success_same_earlier_payment'] = array($s, $old, null, array(200, 'paid', array(H_P_OLD), null, null, true, array('no_note' => true)));
+    // The note itself waits for the order lock: busy there, no note yet and 503 (MIA POS retries).
+    $s = $twoOk; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_OLD; $s['note_lock_busy'] = true;
+    $c['parallel_success_note_lock_busy'] = array($s, $vic, null, array(503, 'paid', array(H_P_VIC), null, null, true, array('no_note' => true, 'log' => 'note not added yet')));
+    // 4. Refusals of callbacks with a valid signature are logged as errors whatever the log settings (OpenCart:
+    // debug off); a SUCCESS for an existing order also gets the staff note.
+    $s = $base; $s['payments'] = array(); $s['debug'] = false;
+    $c['signed_refusal_no_mia_payment_logged'] = array($s, $vic, null, array(400, 'pending', array(), 'received but not applied (order has no MIA POS payment)', null, true,
+        array('notes_count' => 1, 'log' => 'order has no MIA POS payment', 'errlog' => 'order has no MIA POS payment')));
+    $s = $base; $s['mia_order'] = false; $s['debug'] = false;
+    $c['signed_refusal_other_method_logged'] = array($s, $vic, null, array(400, 'pending', array(), 'received but not applied (order is not paid with MIA POS)', null, true,
+        array('notes_count' => 1, 'log' => 'order is not paid with MIA POS', 'errlog' => 'order is not paid with MIA POS')));
+    $s = $base; $s['payments'] = array(); $s['debug'] = false; $s['lock'] = 'busy';
+    $c['signed_refusal_note_lock_busy'] = array($s, $vic, null, array(503, 'pending', array(), null, null, true, array('no_note' => true, 'log' => 'note not added yet')));
+    $s = $base; $s['payments'] = array(); $s['debug'] = false;
+    $c['signed_refusal_expired_no_note'] = array($s, $exp, null, array(400, 'pending', array(), null, null, true, array('no_note' => true, 'log' => 'order has no MIA POS payment')));
+    $s = $base; $s['debug'] = false;
+    $c['signed_refusal_unknown_order_logged'] = array($s, h_result(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 999), null, array(404, 'pending', array(), null, null, true,
+        array('no_note' => true, 'log' => 'order ID 999 not found', 'errlog' => 'order ID 999 not found')));
+    $s = $base; $s['debug'] = false;
+    $c['signed_unknown_status_logged'] = array($s, h_result(H_P_VIC, 'REFUNDED_HARNESS', 150.75, H_T_VIC, 5), null, array(400, 'pending', array(), null, null, true,
+        array('log' => 'unknown payment status', 'errlog' => 'unknown payment status')));
+    $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
+    $c['amount_mismatch_logged_debug_off'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), 'received but not applied (terminal, order, amount or currency differ)', null, true,
+        array('log' => 'amount or currency differ', 'errlog' => 'amount or currency differ')));
+    $s = $base; $s['debug'] = false; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'FAILED', 150.75, H_T_VIC, 5));
+    $c['api_failed_logged_debug_off'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC), null, null, true,
+        array('no_note' => true, 'log' => 'as FAILED', 'errlog' => 'as FAILED')));
+    // A field MIA POS does not sign (it may have added one): logged with debug off, the field name is not.
+    // CS-Cart writes it to the PHP error log: the request is not authenticated, so no row in the shop's
+    // database log.
+    $r = $vic; $r['HARNESS_MARK_FIELD'] = 'HARNESS_MARK_VALUE'; $s = $base; $s['debug'] = false;
+    $c['unsigned_field_logged_debug_off'] = array($s, $r, null, array(
+        'cscart' => array(400, 'pending', array(), null, null, false, array('errlog' => 'not signed by MIA POS', 'no_log' => array('not signed by MIA POS', 'HARNESS_MARK'))),
+        'opencart' => array(400, 'pending', array(), null, null, false, array('log' => 'not signed by MIA POS', 'no_log' => 'HARNESS_MARK')),
+    ));
+    // 5. A failed public key fetch is not repeated for 60 s, so a flood without a cached key does not become a
+    // flood of API calls.
+    $s = $base; $s['key_failed_ago'] = 10;
+    $c['key_fetch_failed_recently_not_repeated'] = array($s, $vic, null, array(503, 'pending', array(), null, null, true, array('key_calls' => 0)));
+    $s = $base; $s['key_failed_ago'] = 120;
+    $c['key_fetch_failed_long_ago_fetched'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('key_calls' => 1, 'cache' => 'right')));
+    $s = $base; $s['key_down'] = true;
+    $c['key_fetch_failure_recorded'] = array($s, $vic, null, array(503, 'pending', array(), null, null, true, array('key_calls' => 1, 'key_failed' => true)));
+
+    // Two payments of the order succeed. Request A (the earlier payment) is completing the order:
+    // the order is already in the paid status when request B (the current payment) reads it to route the
+    // callback, but A still holds the order lock. B must not answer from that read: it asks the API, waits
+    // for the lock, finds the order paid by A and leaves one staff note and an error in the log.
+    $s = $twoOk; $s['status'] = 'paid'; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_OLD; $s['debug'] = false;
+    $c['interleave_current_payment_while_earlier_completes'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC),
+        'payment ' . H_P_VIC . ' received but not applied (order already paid by payment ' . H_P_OLD . ', possible double payment)', null, true,
+        array('notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
+    $s = $twoOk; $s['status'] = 'paid'; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC; $s['debug'] = false;
+    $c['interleave_earlier_payment_while_current_completes'] = array($s, $old, null, array(200, 'paid', array(H_P_OLD),
+        'payment ' . H_P_OLD . ' received but not applied (order already paid by payment ' . H_P_VIC . ', possible double payment)', null, true,
+        array('notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
+    // The shop fails after the status change (a mail that cannot be sent): the order is paid and names its
+    // paying payment, the error is logged, 500 so MIA POS retries (the retry is current_payment_success_repeat_after_it_paid).
+    $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
+    $c['exception_after_status_change'] = array($s, $vic, null, array(500, 'paid', array(H_P_VIC), null, null, false,
+        array('marker' => H_P_VIC, 'marker_first' => true, 'no_note' => true, 'log' => 'processing error', 'errlog' => 'processing error')));
+    $s = $twoOk; $s['throw_after_status'] = true; $s['debug'] = false;
+    $c['exception_after_status_change_earlier_payment'] = array($s, $old, null, array(500, 'paid', array(H_P_OLD), null, null, false,
+        array('marker' => H_P_OLD, 'marker_first' => true, 'no_note' => true, 'log' => 'processing error', 'errlog' => 'processing error')));
+    // Callbacks MIA POS sends again (503) are logged with debug off.
+    $s = $base; $s['api'] = 'down'; $s['debug'] = false;
+    $c['api_unreachable_logged_debug_off'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC), null, null, true, array('log' => 'will retry')));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5)); $s['debug'] = false;
+    $c['api_not_finished_logged_debug_off'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC), null, null, true, array('log' => 'will retry')));
+    // CS-Cart writes this line, about a request whose signature is not checked yet, to its database log only
+    // with debug on, and always to the PHP error log.
+    $s = $base; $s['key_down'] = true; $s['debug'] = false;
+    $c['signature_check_unavailable_logged_debug_off'] = array($s, $vic, null, array(
+        'cscart' => array(503, 'pending', array(), null, null, true, array('errlog' => 'will retry', 'no_log' => 'signature could not be checked')),
+        'opencart' => array(503, 'pending', array(), null, null, true, array('log' => 'will retry')),
+    ));
+    // Requests refused before the signature is verified reach no log with debug off.
+    $s = $base; $s['debug'] = false;
+    $c['presignature_refusal_debug_off_not_logged'] = array($s, $vic, $exp, array(400, 'pending', array(), null, null, true,
+        array('no_log' => array('callback received', 'invalid signature'))));
+    // CS-Cart: the order was placed with a second payment method of the same terminal: the API is asked
+    // with that method's settings; other settings than the first method's are a configuration error.
+    $s = $base; $s['method'] = 'other_settings'; $s['debug'] = false;
+    $c['order_method_with_other_api_settings'] = array($s, $vic, null, array(
+        'cscart' => array(500, 'pending', array(), null, null, true, array('errlog' => 'different API settings')),
+        'opencart' => array(200, 'paid', array(H_P_VIC)),
+    ));
+    $s = $base; $s['method'] = 'same_settings';
+    $c['order_method_with_same_api_settings'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC)));
+    // A value of a signed callback with a line break cannot start a forged log entry.
+    $s = $base; $s['payments'] = array(); $s['debug'] = false;
+    $c['signed_refusal_payment_id_with_line_break'] = array($s, h_result(H_P_VIC . "\nHARNESS_FAKE_ENTRY", 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
+        400, 'pending', array(), 'received but not applied (order has no MIA POS payment)', null, true, array('log_line_break_mark' => 'HARNESS_FAKE_ENTRY')));
+    $odd = H_P_OLD . "\nHARNESS_FAKE_ENTRY";
+    $s = $base; $s['api'] = array($odd => h_api($odd, 'SUCCESS', 150.75, H_T_VIC, 6)); $s['debug'] = false;
+    $c['other_payment_id_with_line_break'] = array($s, h_result($odd, 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
+        'cscart' => array(200, 'pending', array($odd), null, null, true, array('log_line_break_mark' => 'HARNESS_FAKE_ENTRY', 'errlog' => 'not a payment of this shop')),
+        'opencart' => array(400, 'pending', array(), 'received but not applied (payment not started for this order)', null, true, array('log_line_break_mark' => 'HARNESS_FAKE_ENTRY')),
+    ));
+    // OpenCart: entries sent to the customer are never read as the module's records: one quoting a
+    // success note does not make a paid order "paid by this payment", one quoting a started payment does not
+    // make a payment the order's.
+    $s = $base; $s['status'] = 'paid';
+    $s['buyer_comments'] = array('MIA POS Success, source callback: paymentId ' . H_P_VIC . ', status SUCCESS, amount 150.75, currency MDL, terminalId ' . H_T_VIC);
+    $c['customer_entry_quotes_success_note'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC),
+        'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', null, true));
+    $s = $base; $s['buyer_comments'] = array(sprintf('mia_payment_id: %s, redirect_salt: %s', H_P_UNK, h_token(8)));
+    $c['customer_entry_quotes_started_payment'] = array($s, $unk, null, array(
+        'opencart' => array(400, 'pending', array(), 'received but not applied (payment not started for this order)', null, true),
+        'cscart' => array(200, 'pending', array(H_P_UNK)),
+    ));
+    // CS-Cart: paying empties the cart of a registered buyer only, read by that buyer.
+    $s = $base; $s['guest'] = true;
+    $c['guest_order_paid_no_cart_read'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC), null, null, false, array('cart_users' => array())));
+    $c['registered_order_paid_buyer_cart_read'] = array($base, $vic, null, array(
+        'cscart' => array(200, 'paid', array(H_P_VIC), null, null, false, array('cart_users' => array(1))),
+        'opencart' => array(200, 'paid', array(H_P_VIC)),
+    ));
+    return $c;
+}
+
+/** Return cases that must look the same to the buyer: nothing tells whether the order exists. */
+function h_neutral_redirect_cases($plugin)
+{
+    $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer');
+    // CS-Cart keeps the token of the latest payment only: the return from an earlier payment is one of them.
+    return $plugin === 'cscart' ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success')) : $same;
+}
+
+/**
+ * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
+ * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
+ * no status change); per plugin where they differ.
+ */
+function h_redirect_cases()
+{
+    $okApi = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true, 'order' => 5, 'token' => 'current');
+    $c = array();
+    $c['r_genuine_success'] = array($base, array('paid', array(H_P_VIC), 'success', null));
+    // A token that does not match: one neutral answer (CS-Cart: "your payment is being processed",
+    // also for the token of an earlier payment of the order), the same whether the order exists or not.
+    $neutral = array('opencart' => array('pending', array(), 'checkout', 'error_invalid_session'), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing'));
+    $s = $base; $s['token'] = '';
+    $c['r_empty_token'] = array($s, $neutral);
+    $s = $base; $s['token'] = 'mia_656e0f1a2b3c4.12345678';
+    $c['r_wrong_token'] = array($s, $neutral);
+    $s = $base; $s['token'] = array(h_token(0));
+    $c['r_token_not_a_string'] = array($s, $neutral);
+    $s = $base; $s['order'] = 999;
+    $c['r_unknown_order_same_answer'] = array($s, $neutral);
+    // With debug off, a return with a token that does not match reaches no log (anybody can send one).
+    $s = $base; $s['token'] = 'mia_656e0f1a2b3c4.12345678'; $s['debug'] = false;
+    $c['r_wrong_token_debug_off_not_logged'] = array($s, array(
+        'opencart' => array('pending', array(), 'checkout', 'error_invalid_session', null, array('no_log' => 'token')),
+        'cscart' => array('pending', array(), 'checkout', 'text_payment_processing', null, array('no_log' => 'token')),
+    ));
+    $s = $base; $s['mia_order'] = false;
+    $c['r_order_of_other_payment_method'] = array($s, array('pending', array(), 'checkout', 'error_no_order'));
+    $s = $base; $s['api'] = array();
+    $c['r_api_payment_not_found'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(); $s['status'] = 'paid';
+    $c['r_api_payment_not_found_order_paid'] = array($s, array('paid', array(), 'success', null));
+    $s = $base; $s['api'] = 'down';
+    $c['r_api_unreachable'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
+    $c['r_api_answer_without_status'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5));
+    $c['r_api_expired'] = array($s, array('opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed'), 'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed')));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'paid';
+    $c['r_api_expired_order_paid'] = array($s, array('paid', array(), 'success', null));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'cancelled';
+    $c['r_api_expired_order_cancelled'] = array($s, array('cancelled', array(), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $c['r_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 1.00, H_T_VIC, 5));
+    $c['r_api_other_amount'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_ATT, 5));
+    $c['r_api_other_terminal'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 6));
+    $c['r_api_other_order'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 6));
+    $c['r_api_expired_other_order'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    $s = $base; $s['lock'] = 'busy';
+    $c['r_lock_busy'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing'));
+    // A shop that installed the CS-Cart addon before the message existed gets the English text, not the key.
+    $s = $base; $s['lock'] = 'busy'; $s['lang_missing'] = true;
+    $c['r_lock_busy_message_before_reinstall'] = array($s, array(
+        'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing'),
+        'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Your payment is being processed. The order status will be updated shortly.'),
+    ));
+    // A reload of the fail page: no second history entry, no second mail.
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'failed';
+    $c['r_api_expired_order_already_failed'] = array($s, array(
+        'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', true, array('new_rows' => 0)),
+        'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', true),
+    ));
+    // The order was marked paid meanwhile with no MIA POS payment recorded: a note, the neutral page.
+    $s = $base; $s['lock'] = 'concurrent_paid';
+    $c['r_concurrent_request_paid_it'] = array($s, array('paid', array(H_P_VIC), 'checkout', 'text_payment_processing', true,
+        array('note' => 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', 'notes_count' => 1)));
+    // The buyer returns from an earlier payment of the order (CS-Cart keeps only the latest token).
+    $two = $base; $two['payments'] = array(H_P_OLD, H_P_VIC); $two['token'] = 'earlier';
+    $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $c['r_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $c['r_earlier_payment_success'] = array($s, array('opencart' => array('paid', array(H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    // The buyer returns from the current payment while another payment of the order has just paid
+    // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
+    // "being processed" page. Extras (index 5) as for callbacks.
+    $s = $base; $s['payments'] = array(H_P_OLD, H_P_VIC); $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_OLD; $s['debug'] = false;
+    $c['r_paid_by_other_payment_meanwhile'] = array($s, array('paid', array(H_P_VIC), 'checkout', 'text_payment_processing', true,
+        array('note' => 'possible double payment', 'notes_count' => 1, 'log' => 'possible double payment', 'errlog' => 'possible double payment')));
+    $s = $base; $s['lock'] = 'concurrent_paid'; $s['concurrent_payer'] = H_P_VIC;
+    $c['r_paid_by_same_payment_meanwhile'] = array($s, array('paid', array(H_P_VIC), 'success', null, true, array('no_note' => true)));
+    return $c;
+}
+
+function h_redirect_case($name)
+{
+    $cases = h_redirect_cases();
+    if (!isset($cases[$name])) {
+        fwrite(STDERR, "unknown redirect case $name\n");
+        exit(2);
+    }
+    $state = $cases[$name][0];
+    $n = count($state['payments']);
+    if ($state['token'] === 'current') {
+        $token = h_token($n - 1);
+    } elseif ($state['token'] === 'earlier') {
+        $token = h_token(0);
+    } else {
+        $token = $state['token'];
+    }
+    return array($state, array('orderId' => (string)$state['order'], 'salt' => $token));
+}
+
+function h_pay_expect($name, $plugin)
+{
+    $cases = h_pay_cases();
+    $e = $cases[$name][1];
+    return isset($e[$plugin]) ? $e[$plugin] : $e;
+}
+
+function h_redirect_expect($name, $plugin)
+{
+    $cases = h_redirect_cases();
+    $e = $cases[$name][1];
+    return isset($e[$plugin]) ? $e[$plugin] : $e;
+}
+
+/**
+ * Payment start for order 5 (CS-Cart processPaymentRequest, OpenCart pay()). 'create': throw (default) | ok |
+ * error_with_details (the API error text holds a URL and a marker). Expectation: (status, createPayment calls,
+ * optional extras: recorded = the new payment is saved for the order, no_changes = no status change,
+ * no_text = text nothing the buyer or the order history shows may hold, log = text the log must hold).
+ */
+function h_pay_cases()
+{
+    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => array(), 'fail_update' => false);
+    $c = array();
+    $s = $base; $s['status'] = 'paid';
+    $c['p_paid_order_gets_no_new_payment'] = array($s, array('paid', 0));
+    $c['p_pending_order_starts_payment'] = array($base, array('pending', 1));
+    $s = $base; $s['status'] = 'shipped';
+    $c['p_shipped_order_gets_no_new_payment'] = array($s, array('shipped', 0));
+    $s = $base; $s['status'] = 'cancelled';
+    $c['p_cancelled_order_gets_no_new_payment'] = array($s, array('cancelled', 0));
+    $s = $base; $s['status'] = 'failed';
+    $c['p_failed_order_starts_payment'] = array($s, array('failed', 1));
+    $s = $base; $s['status'] = 'new';
+    $c['p_new_order_starts_payment'] = array($s, array('new', 1));
+    $s = $base; $s['create'] = 'ok';
+    $c['p_payment_created_and_saved'] = array($s, array('pending', 1, array('recorded' => true)));
+    // 2. A callback of an earlier payment pays the order while the new payment is being created: the order is
+    // read again under its lock, stays paid, and the new payment is not saved.
+    $s = $base; $s['create'] = 'ok'; $s['lock'] = 'concurrent_paid';
+    $c['p_repay_races_callback_order_stays_paid'] = array($s, array('paid', 1, array('recorded' => false, 'no_changes' => true)));
+    // The buyer is asked to try again; the order lock is not waited for a second time.
+    $s = $base; $s['create'] = 'ok'; $s['lock'] = 'busy';
+    $c['p_repay_order_busy_payment_not_saved'] = array($s, array('pending', 1, array('recorded' => false, 'no_changes' => true, 'shown' => 'error_order_busy', 'locks' => 1)));
+    // 3. The API error text (URL, cURL error) reaches the log only, not the buyer or the order history.
+    $s = $base; $s['create'] = 'error_with_details'; $s['debug'] = false;
+    $c['p_api_error_text_not_shown'] = array($s, array('pending', 1, array('recorded' => false, 'no_text' => 'HARNESS_API_DETAIL', 'log' => 'HARNESS_API_DETAIL')));
+    // OpenCart: no payment for an order placed with another payment method (CS-Cart runs the
+    // add-on only for the orders of its own payment methods).
+    $s = $base; $s['mia_order'] = false;
+    $c['p_order_of_other_method_gets_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_invalid_session')), 'cscart' => array('pending', 1)));
+    // OpenCart: a database error, or a PHP error, while the payment starts: the buyer and the order
+    // history get the module's text only, the detail goes to the log.
+    foreach (array('exception', 'error') as $kind) {
+        $s = $base; $s['create'] = 'ok'; $s['db_error'] = $kind; $s['debug'] = false;
+        $c['p_database_' . $kind . '_text_not_shown'] = array($s, array(
+            'opencart' => array('pending', 1, array('recorded' => false, 'no_text' => 'HARNESS_SQL_DETAIL', 'log' => 'HARNESS_SQL_DETAIL', 'shown' => 'error_payment_start')),
+            'cscart' => array('pending', 1, array('recorded' => true)),
+        ));
+    }
+    // CS-Cart: starting the payment does not rebuild the order from a cart, for a guest neither.
+    $s = $base; $s['create'] = 'ok'; $s['guest'] = true;
+    $c['p_guest_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
+    $s = $base; $s['create'] = 'ok';
+    $c['p_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
+    return $c;
+}
+
+/** Genuine results as ecomm-svc sends them (JSON numbers as Jackson writes them), for the sign-string identity check. */
+function h_sign_vectors()
+{
+    $v = array();
+    foreach (array('100', '100.5', '100.50', '0.01', '1234567.89') as $amount) {
+        foreach (array(false, true) as $swift) {
+            $json = '{"terminalId":"' . H_T_VIC . '","orderId":"5","paymentId":"' . H_P_VIC . '","status":"SUCCESS","amount":' . $amount
+                . ',"currency":"MDL","paymentType":"qr","paymentDate":"' . H_DATE . '"'
+                . ($swift ? ',"swiftMessageId":"MSG-0001","swiftPayerBank":"MICBMD2X"' : '') . '}';
+            $v['amount ' . $amount . ($swift ? ' with swift' : ' no swift')] = json_decode($json, true);
+        }
+    }
+    return $v;
+}
+
+/** Callback cases refused before the signature is verified: all answer 400 with the same body. */
+function h_presignature_cases()
+{
+    return array(
+        'other_merchant_genuine_callback', 'forgery_semicolon_resplit', 'forgery_extra_fields', 'other_merchant_expired',
+        'bad_signature', 'unknown_order_foreign_terminal', 'unknown_order_own_terminal_bad_signature', 'signature_not_a_string',
+        'log_of_long_body_with_control_chars', 'missing_currency_signed', 'empty_currency_signed', 'null_amount_signed',
+        'key_young_not_refetched', 'bad_signature_refetches_once', 'bad_signature_young_key_no_fetch',
+        'unverified_value_not_logged', 'unsigned_field_name_not_logged', 'invalid_json_refused', 'bad_structure_refused',
+    );
+}
+
+/**
+ * One GET_LOCK in the harness, by the scenario's lock mode: [locked (0|1), whether another request paid the
+ * order while this one waited for the lock].
+ */
+function h_lock_attempt(array &$H)
+{
+    $H['locks']++;
+    $n = $H['locks'];
+    $mode = $H['lock'];
+    if ($mode === 'busy' || ($mode === 'busy_after_first' && $n > 1) || (!empty($H['note_lock_busy']) && $n > 1)) {
+        return array(0, false);
+    }
+    return array(1, $mode === 'concurrent_paid' || ($mode === 'paid_on_second' && $n === 2));
+}
+
+function h_case($name)
+{
+    $cases = h_cases();
+    if (!isset($cases[$name])) {
+        fwrite(STDERR, "unknown case $name\n");
+        exit(2);
+    }
+    list($state, $body, $signedFrom) = $cases[$name];
+    if (isset($state['raw_body'])) {
+        return array($state, $state['raw_body']);
+    }
+    $sig = $signedFrom === 'array' ? array(h_sign($body)) : h_sign($signedFrom === null ? $body : $signedFrom);
+    return array($state, json_encode(array('result' => $body, 'signature' => $sig)));
+}
+
+function h_expect($name, $plugin)
+{
+    $cases = h_cases();
+    $e = $cases[$name][3];
+    return isset($e[$plugin]) ? $e[$plugin] : $e;
+}

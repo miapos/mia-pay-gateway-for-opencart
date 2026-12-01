@@ -1,0 +1,243 @@
+<?php
+// Runs every callback, buyer's return and payment start scenario of common.php through the module, each in
+// its own PHP process, and compares the outcome with the expectation. The same file in the CS-Cart and the
+// OpenCart module. Usage: php run_plugin.php <cscart|opencart> <module tree>
+require __DIR__ . '/common.php';
+
+$plugin = $argv[1];
+$dir = $argv[2];
+$runner = __DIR__ . '/' . $plugin . '_case.php';
+$pass = 0;
+$fail = 0;
+
+function h_run($runner, $dir, $name)
+{
+    $out = tempnam(sys_get_temp_dir(), 'hcase');
+    $cmd = sprintf('php %s %s %s %s 2>&1', escapeshellarg($runner), escapeshellarg($dir), escapeshellarg($name), escapeshellarg($out));
+    $stdout = shell_exec($cmd);
+    $r = json_decode((string)file_get_contents($out), true);
+    unlink($out);
+    return array($r, trim((string)$stdout));
+}
+
+function h_ids($list)
+{
+    return implode(',', array_map(function ($p) { return substr($p, 0, 4); }, $list));
+}
+
+/** Logged text written from a received body has no control characters and a bounded length. */
+function h_logs_clean($r)
+{
+    foreach (isset($r['logs']) ? $r['logs'] : array() as $line) {
+        if (strpos($line, 'raw data') !== false && (preg_match('/[\x00-\x1F\x7F]/', $line) || strlen($line) > 2100)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Every order lock name is scoped to the shop (hash of database name and table prefix) and fits MySQL's 64. */
+function h_lock_names_ok($r, $plugin)
+{
+    $shop = substr(sha1('harness_db|' . ($plugin === 'cscart' ? 'hx_' : 'oc_')), 0, 16);
+    foreach (isset($r['lock_names']) ? $r['lock_names'] : array() as $name) {
+        if (!preg_match('/^mia_pos_' . $shop . '_\d+$/', $name) || strlen($name) > 64) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Order history the customer is sent carries no MIA POS payment data (OpenCart notify = true). */
+function h_customer_notes_clean($r)
+{
+    foreach (isset($r['customer_notes']) ? $r['customer_notes'] : array() as $c) {
+        if (preg_match('/[{}]|' . H_P_VIC . '|' . H_P_OLD . '|' . H_T_VIC . '|swift|terminal/i', $c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * The checks an expectation adds (its extras), each optional: [ok, description of what failed].
+ * key_calls, cache, key_failed: public key fetches, the key cached afterwards, a failed fetch recorded.
+ * log / no_log: text a log line must hold / that no log line may hold (one text or a list). errlog: text the
+ * PHP error log must hold (CS-Cart, written whatever its log settings). log_line_break_mark: a value with a
+ * line break before this mark did not start an entry of its own in the file log (CS-Cart: the PHP error
+ * log, OpenCart: its log). note, no_note, notes_count: the staff notes on the order. marker: the payment
+ * recorded as the one that paid the order; marker_first: it was recorded before (CS-Cart) or with (OpenCart)
+ * the change to the paid status. new_rows: OpenCart order history entries added. recorded: the new payment
+ * is saved; no_changes: no status change; no_text: text nothing the buyer or the order history shows may
+ * hold; shown: text the buyer is shown; locks: order lock attempts; rebuilds: the order rebuilt from a cart
+ * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart).
+ */
+function h_extras_ok($r, $x, $plugin)
+{
+    $bad = array();
+    $logs = implode("\n", isset($r['logs']) ? $r['logs'] : array());
+    $staff = isset($r['staff_notes']) ? $r['staff_notes'] : '';
+    $shown = $r['body'] . json_encode($r['notify']) . json_encode($r['lang_params']) . json_encode($r['error_key']);
+    if (isset($x['key_calls']) && (int)$r['key_calls'] !== $x['key_calls']) {
+        $bad[] = 'key_calls=' . $r['key_calls'];
+    }
+    if (isset($x['cache']) && $r['cache'] !== $x['cache']) {
+        $bad[] = 'cache=' . var_export($r['cache'], true);
+    }
+    foreach (isset($x['no_log']) ? (array)$x['no_log'] : array() as $text) {
+        if (strpos($logs, $text) !== false) {
+            $bad[] = 'log contains ' . $text;
+        }
+    }
+    if (isset($x['log']) && strpos($logs, $x['log']) === false) {
+        $bad[] = 'log lacks ' . $x['log'];
+    }
+    if (!empty($x['no_note']) && strpos($staff, 'received but not applied') !== false) {
+        $bad[] = 'unexpected staff note';
+    }
+    if (isset($x['notes_count']) && substr_count($staff, 'received but not applied') !== $x['notes_count']) {
+        $bad[] = 'staff notes=' . substr_count($staff, 'received but not applied');
+    }
+    if (isset($x['note']) && strpos($staff, $x['note']) === false) {
+        $bad[] = 'staff note lacks ' . $x['note'];
+    }
+    if (isset($x['errlog']) && $plugin === 'cscart' && strpos($r['errlog'], $x['errlog']) === false) {
+        $bad[] = 'PHP error log lacks ' . $x['errlog'];
+    }
+    if (isset($x['log_line_break_mark'])) {
+        // The file log: CS-Cart's PHP error log, OpenCart's log (one write() per entry). The value must be
+        // logged, and not after a line break of its own.
+        $mark = $x['log_line_break_mark'];
+        $file = $plugin === 'cscart' ? $r['errlog'] : implode("\0", $r['logs']);
+        if (strpos($file, $mark) === false) {
+            $bad[] = 'the value is not logged';
+        } elseif (preg_match('/[\r\n]' . preg_quote($mark, '/') . '/', $file)) {
+            $bad[] = 'a callback value started a log entry';
+        }
+    }
+    if (isset($x['key_failed']) && $r['key_failed'] !== $x['key_failed']) {
+        $bad[] = 'key failure recorded=' . var_export($r['key_failed'], true);
+    }
+    if (isset($x['marker']) && $r['marker'] !== $x['marker']) {
+        $bad[] = 'paying payment recorded=' . var_export($r['marker'], true);
+    }
+    if (isset($x['marker_first']) && $r['marker_first'] !== $x['marker_first']) {
+        $bad[] = 'paying payment recorded with or before the status=' . var_export($r['marker_first'], true);
+    }
+    if (isset($x['new_rows']) && $r['new_rows'] !== null && (int)$r['new_rows'] !== $x['new_rows']) {
+        $bad[] = 'order history entries added=' . $r['new_rows'];
+    }
+    if (isset($x['recorded']) && $r['recorded'] !== $x['recorded']) {
+        $bad[] = 'new payment saved=' . var_export($r['recorded'], true);
+    }
+    if (!empty($x['no_changes']) && $r['status_changes'] !== array()) {
+        $bad[] = 'status changes ' . json_encode($r['status_changes']);
+    }
+    if (isset($x['no_text'])) {
+        // Everything the buyer is shown or the order history keeps.
+        if (strpos($shown . $staff . json_encode($r['customer_notes']), $x['no_text']) !== false) {
+            $bad[] = 'buyer or history shows ' . $x['no_text'];
+        }
+    }
+    if (isset($x['shown']) && strpos($shown, $x['shown']) === false) {
+        $bad[] = 'buyer is not shown ' . $x['shown'] . ': ' . $shown;
+    }
+    if (isset($x['locks']) && (int)$r['locks'] !== $x['locks']) {
+        $bad[] = 'order lock attempts=' . $r['locks'];
+    }
+    if (isset($x['rebuilds']) && (int)$r['rebuilds'] !== $x['rebuilds']) {
+        $bad[] = 'order rebuilt from a cart ' . $r['rebuilds'] . ' times';
+    }
+    if (isset($x['cart_users']) && $r['cart_users'] !== $x['cart_users']) {
+        $bad[] = 'carts read for ' . json_encode($r['cart_users']);
+    }
+    if (!empty($x['generic_400']) && trim($r['body']) !== 'Invalid callback') {
+        $bad[] = 'body ' . json_encode(trim($r['body']));
+    }
+    if (!h_lock_names_ok($r, $plugin)) {
+        $bad[] = 'lock names ' . json_encode($r['lock_names']);
+    }
+    if (!h_customer_notes_clean($r)) {
+        $bad[] = 'customer notes ' . json_encode($r['customer_notes']);
+    }
+    return array(!$bad, implode('; ', $bad));
+}
+
+function h_report($ok, $name, $got, $detail)
+{
+    global $pass, $fail;
+    $ok ? $pass++ : $fail++;
+    printf("%-4s %-52s %s%s\n", $ok ? 'PASS' : 'FAIL', $name, $got, $ok ? '' : ' ' . $detail);
+}
+
+foreach (array_keys(h_cases()) as $name) {
+    list($r, $stdout) = h_run($runner, $dir, $name);
+    if (!is_array($r)) {
+        h_report(false, $name, 'no result', $stdout);
+        continue;
+    }
+    $got = sprintf('%s %s api=[%s] | %s', $r['code'], $r['status'], h_ids($r['api_calls']), substr(trim(preg_replace('/\s+/', ' ', $r['body'])), 0, 50));
+    $e = h_expect($name, $plugin);
+    $x = isset($e[6]) ? $e[6] : array();
+    if (in_array($name, h_presignature_cases(), true)) {
+        $x['generic_400'] = true;
+    }
+    list($xOk, $xBad) = h_extras_ok($r, $x, $plugin);
+    $ok = $r['error'] === null
+        && (int)$r['code'] === $e[0]
+        && $r['status'] === $e[1]
+        && $r['api_calls'] === $e[2]
+        && (!isset($e[3]) || strpos($r['staff_notes'], $e[3]) !== false)
+        && (!isset($e[4]) || (isset($r['stored']) && $r['stored'] === $e[4]))
+        && (empty($e[5]) || $r['status_changes'] === array())
+        && h_logs_clean($r)
+        && $xOk;
+    h_report($ok, $name, $got, sprintf('(expected %d %s api=[%s]%s%s) changes=%s logs_clean=%s %s staff=%s %s %s', $e[0], $e[1], h_ids($e[2]),
+        isset($e[3]) ? ' note~' . $e[3] : '', isset($e[4]) ? ' stored=' . $e[4] : '', json_encode($r['status_changes']),
+        var_export(h_logs_clean($r), true), $xBad, json_encode($r['staff_notes']), $r['error'], $stdout));
+}
+
+$neutral = array();
+foreach (array_keys(h_redirect_cases()) as $name) {
+    list($r, $stdout) = h_run($runner, $dir, $name);
+    if (!is_array($r)) {
+        h_report(false, $name, 'no result', $stdout);
+        continue;
+    }
+    $got = sprintf('%s api=[%s] page=%s msg=%s', $r['status'], h_ids($r['api_calls']), var_export($r['page'], true), var_export($r['error_key'], true));
+    $e = h_redirect_expect($name, $plugin);
+    list($xOk, $xBad) = h_extras_ok($r, isset($e[5]) ? $e[5] : array(), $plugin);
+    // CS-Cart: the "being processed" message is a notice, every other message an error.
+    $typeOk = $plugin !== 'cscart' || $e[3] === null || !$r['notify_types']
+        || end($r['notify_types']) === (strpos($e[3], 'text_') === 0 || strpos($e[3], 'Your payment') === 0 ? 'N' : 'E');
+    $ok = $r['error'] === null
+        && $r['status'] === $e[0]
+        && $r['api_calls'] === $e[1]
+        && $r['page'] === $e[2]
+        && $r['error_key'] === $e[3]
+        && (empty($e[4]) || $r['status_changes'] === array())
+        && $typeOk
+        && $xOk;
+    h_report($ok, $name, $got, sprintf('(expected %s api=[%s] page=%s msg=%s) changes=%s type_ok=%s %s %s %s', $e[0], h_ids($e[1]), $e[2], var_export($e[3], true),
+        json_encode($r['status_changes']), var_export($typeOk, true), $xBad, $r['error'], $stdout));
+    if (in_array($name, h_neutral_redirect_cases($plugin), true)) {
+        $neutral[$name] = json_encode(array($r['code'], $r['body'], $r['page'], $r['notify'], $r['notify_types'], $r['lang_params'], $r['error_key'], $r['redirect_url']));
+    }
+}
+// The buyer's view of every return whose token does not match is byte-identical.
+$views = array_unique(array_values($neutral));
+h_report(count($neutral) === count(h_neutral_redirect_cases($plugin)) && count($views) === 1, 'r_neutral_answers_identical',
+    count($views) . ' distinct answer(s) for ' . count($neutral) . ' cases', json_encode($neutral));
+
+foreach (array_keys(h_pay_cases()) as $name) {
+    list($r, $stdout) = h_run($runner, $dir, $name);
+    $e = h_pay_expect($name, $plugin);
+    list($xOk, $xBad) = is_array($r) ? h_extras_ok($r, isset($e[2]) ? $e[2] : array(), $plugin) : array(false, '');
+    $ok = is_array($r) && $r['error'] === null && $r['status'] === $e[0] && (int)$r['create_calls'] === $e[1] && $xOk;
+    h_report($ok, $name, sprintf('%s createPayment=%s', is_array($r) ? $r['status'] : '?', is_array($r) ? $r['create_calls'] : '?'),
+        sprintf('(expected %s %d) %s %s %s', $e[0], $e[1], $xBad, is_array($r) ? $r['error'] : '', $stdout));
+}
+
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 1 neutral + %d payment start checks)\n", $plugin, PHP_VERSION, $pass, $fail,
+    count(h_cases()), count(h_redirect_cases()), count(h_pay_cases()));
+exit($fail ? 1 : 0);

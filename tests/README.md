@@ -1,0 +1,24 @@
+# Tests
+
+Tests of the OpenCart module. They are not part of the module and are not in `mia-pay-gateway.ocmod.zip`.
+
+- `run_plugin.php` runs every callback, buyer's return and payment start scenario of `common.php` through the catalog controller `upload/catalog/controller/extension/payment/mia.php`, each in its own PHP process, with stubbed OpenCart registry, order model and database (`opencart_case.php`) and a stubbed MIA POS API client (`stubs/`), and compares the outcome with the expected one.
+- `sign_test.php` checks that the string the module verifies the signature over is the string MIA POS signs.
+- `net_test.php` runs the bundled HTTP clients (`upload/system/library/mia/sdk`) against a local fake API (`fake_server.php` on 127.0.0.1:8099): the payment id is encoded in the URL, and a request to a server that does not answer ends after about 10 seconds. This part takes about 20 seconds.
+
+## Running
+
+From the repository root, on PHP 7.2 and 8.3, without network access:
+
+```sh
+docker run --rm --network none -v "$PWD":/m:ro php:7.2-cli sh /m/tests/run.sh /m
+docker run --rm --network none -v "$PWD":/m:ro php:8.3-cli sh /m/tests/run.sh /m
+```
+
+With PHP 7.2 or newer (with the openssl extension) installed locally: `sh tests/run.sh`.
+
+The last line is `ALL PASSED` and the exit code is 0 when every check passes; a failed check is printed as a `FAIL` line with what was expected.
+
+## Data
+
+All data is synthetic. The RSA keys that sign the test callbacks are generated for each run in a temporary directory and removed after it; no key or credential is stored in the repository. Nothing leaves the machine: the fake API listens on the loopback interface only.
