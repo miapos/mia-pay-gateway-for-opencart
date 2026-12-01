@@ -287,25 +287,16 @@ class ControllerExtensionPaymentMia extends Controller
             $currentOrderStatus = $orderInfo['order_status_id'];
             $resultStatus = (string)$result['status'];
             if (!$this->isAwaitingPayment($orderInfo)) {
-                // A successful payment for an order that is closed (cancelled, for example) and not paid: once
-                // the API confirms it, the staff get a note to check it; the order status is not changed.
-                if ($resultStatus === $this->p_success && !$this->isPaidStatus($orderInfo)) {
+                // A successful payment for an order that is closed (cancelled, for example), or that another MIA
+                // POS payment of it has paid (the buyer paid an earlier QR and this one too): once the API confirms
+                // it, the staff get a note to check it; the order status is not changed.
+                if ($resultStatus === $this->p_success
+                    && (!$this->isPaidStatus($orderInfo) || $this->isPaidByOtherPayment($orderId, $currentPayId))
+                ) {
                     list($code, $body) = $this->confirmAndCompletePayment($orderId, $currentPayId, $sdk, 'callback');
                     http_response_code($code);
                     echo $body;
                     return;
-                }
-                // A successful payment for an order that another MIA POS payment of it has paid (the buyer paid
-                // an earlier QR and this one too): once the API confirms it, the staff get a note to check a
-                // possible double payment; the order status is not changed.
-                if ($resultStatus === $this->p_success) {
-                    $payingIds = $this->getPayingPaymentIds($orderId);
-                    if ($payingIds && !$this->hasPaymentId($payingIds, $currentPayId)) {
-                        list($code, $body) = $this->confirmDoublePayment($orderId, $currentPayId, $payingIds, $sdk);
-                        http_response_code($code);
-                        echo $body;
-                        return;
-                    }
                 }
                 $this->logIfDebug("MIA POS callback order $orderId is already in a final state [$currentOrderStatus]. Ignoring callback for status $resultStatus.");
                 echo 'OK';
@@ -446,9 +437,13 @@ class ControllerExtensionPaymentMia extends Controller
                 $this->response->redirect($this->url->link('checkout/success', '', true));
                 return;
             }
-            if ($outcome === 'busy') {
-                // The callback is updating the order right now: not an error for the buyer.
-                $this->logIfDebug("{$type} URL: order ID $orderId is being updated by another request", 'info');
+            if ($outcome === 'paid_by_other') {
+                // Another payment of the order paid it meanwhile: a note for the staff, a neutral message for the buyer.
+                $this->recordUnappliedPayment($orderId, $payId, $this->doublePaymentReason($this->getPayingPaymentIds($orderId)));
+            }
+            if ($outcome === 'busy' || $outcome === 'paid_by_other') {
+                // Not an error for the buyer: the callback is updating the order right now, or has paid it.
+                $this->logIfDebug("{$type} URL: order ID $orderId is being updated by another request ($outcome)", 'info');
                 $this->redirectWithError('checkout/checkout', 'text_payment_processing');
                 return;
             }
@@ -598,8 +593,8 @@ class ControllerExtensionPaymentMia extends Controller
      *  - not SUCCESS (expired, declined...): 200, nothing changes;
      *  - SUCCESS: confirmed with the MIA POS API like the current payment. Confirmed and the order still
      *    waits for payment: the earlier payment pays the order (the buyer paid the earlier QR). Confirmed
-     *    and the order is paid or closed: an order history note for the merchant to check, 200 (503 while
-     *    another request holds the order); no note when this payment is the one that paid the order.
+     *    and the order is paid by another payment or closed: an order history note for the merchant to
+     *    check, 200 (503 while another request holds the order); no note when this payment paid the order.
      *    Shown as failed or not matching the order: 200, order unchanged. API not answering or not showing
      *    the payment as finished yet: 503.
      *
@@ -641,17 +636,7 @@ class ControllerExtensionPaymentMia extends Controller
             return [200, 'OK'];
         }
 
-        $outcome = $this->completeOrderByPayment($orderId, $payId, $payment, 'callback, earlier payment');
-        if ($outcome === 'already_paid') {
-            $payingIds = $this->getPayingPaymentIds($orderId);
-            if ($this->hasPaymentId($payingIds, $payId)) {
-                // This payment paid the order (the buyer came back through its return URL first).
-                $this->logIfDebug("MIA POS callback: earlier payment $payId has paid order ID $orderId already");
-                return [200, 'OK'];
-            }
-            return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, $this->doublePaymentReason($payingIds)));
-        }
-        return $this->completionResponse($outcome, $orderId, $payId, $payment);
+        return $this->completionResponse($this->completeOrderByPayment($orderId, $payId, $payment, 'callback, earlier payment'), $orderId, $payId, $payment);
     }
 
     /**
@@ -665,6 +650,8 @@ class ControllerExtensionPaymentMia extends Controller
             case 'paid':
             case 'already_paid':
                 return [200, 'OK'];
+            case 'paid_by_other':
+                return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, $this->doublePaymentReason($this->getPayingPaymentIds($orderId))));
             case 'not_awaiting':
                 return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'order does not wait for payment'));
             case 'mismatch':
@@ -688,9 +675,9 @@ class ControllerExtensionPaymentMia extends Controller
      *
      * @return string 'paid' when this request completed the order; 'mismatch' when the API answer is not a
      *                successful payment of this shop's terminal for this order, its total and MDL;
-     *                'already_paid' when the order is paid (isPaidStatus()) and 'not_awaiting' when it is
-     *                otherwise closed; 'busy' when the lock was not obtained; 'update_failed'. Only 'paid'
-     *                changes the order.
+     *                'already_paid' when this payment has paid the order, 'paid_by_other' when the order is
+     *                paid (isPaidStatus()) by another payment and 'not_awaiting' when it is otherwise closed;
+     *                'busy' when the lock was not obtained; 'update_failed'. Only 'paid' changes the order.
      */
     private function completeOrderByPayment($orderId, $payId, $payment, $source)
     {
@@ -706,7 +693,7 @@ class ControllerExtensionPaymentMia extends Controller
                 return 'mismatch';
             }
             if ($this->isPaidStatus($orderInfo)) {
-                return 'already_paid';
+                return $this->isPaidByOtherPayment($orderId, $payId) ? 'paid_by_other' : 'already_paid';
             }
             if (!$this->isAwaitingPayment($orderInfo)) {
                 return 'not_awaiting';
@@ -879,39 +866,6 @@ class ControllerExtensionPaymentMia extends Controller
         return true;
     }
 
-    /**
-     * A SUCCESS callback for the order's current payment when another MIA POS payment of the order has paid it
-     * already. The MIA POS API, asked under this shop's credentials, must show the payment as a successful
-     * payment of this shop's terminal for this order; then the staff get a note on the possible double payment.
-     * The order is not changed.
-     *
-     * @return array [HTTP code, body]: 200 (with the note, or without it when the API shows the payment as
-     *               failed or not of this order); 503 when the API cannot be reached, does not show the payment
-     *               as finished yet, or another request holds the order.
-     */
-    private function confirmDoublePayment($orderId, $payId, array $payingIds, $sdk)
-    {
-        try {
-            $payment = $sdk->getPaymentStatus($payId);
-        } catch (Exception $e) {
-            $this->logIfDebug("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
-            return [503, 'Payment status check failed, retry later'];
-        }
-
-        $status = $this->paymentStatus($payment);
-        if ($status !== $this->p_success && !$this->isFailedStatus($status)) {
-            $this->logIfDebug("MIA POS callback: payment $payId for order ID $orderId is not finished in MIA POS yet (status '$status'), MIA POS will retry", 'error');
-            return [503, 'Payment not confirmed yet, retry later'];
-        }
-        $orderInfo = $this->model_checkout_order->getOrder($orderId);
-        if ($status !== $this->p_success || !$orderInfo || !$this->paymentIsOfOrder($payment, $payId, $orderInfo)) {
-            $this->logIfDebug("MIA POS callback: MIA POS does not show payment $payId as a successful payment of order ID $orderId, order not changed", 'error');
-            return [200, 'OK'];
-        }
-
-        return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, $this->doublePaymentReason($payingIds)));
-    }
-
     /** The reason of a double payment note: the payment that paid the order, when one is recorded. */
     private function doublePaymentReason(array $payingIds)
     {
@@ -924,6 +878,20 @@ class ControllerExtensionPaymentMia extends Controller
     private function hasPaymentId(array $ids, $payId)
     {
         return in_array(strtolower((string)$payId), array_map('strtolower', $ids), true);
+    }
+
+    /**
+     * Another payment than this one paid the order: one recorded as completing it, or, when none is recorded
+     * (paid by other means), the order's current payment.
+     */
+    private function isPaidByOtherPayment($orderId, $payId)
+    {
+        $payingIds = $this->getPayingPaymentIds($orderId);
+        if (!$payingIds) {
+            $current = $this->getPaymentDetails($orderId);
+            $payingIds = [(string)$current['paymentId']];
+        }
+        return !$this->hasPaymentId($payingIds, $payId);
     }
 
     /**
