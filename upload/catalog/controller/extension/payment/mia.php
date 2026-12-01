@@ -86,6 +86,8 @@ class ControllerExtensionPaymentMia extends Controller
 
         $order_id = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
         $orderBusy = false;
+        // The return token of the payment being started, left out of every text logged here.
+        $salt = '';
         try {
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
 
@@ -150,10 +152,10 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $response = $sdk->createPayment($payment_data);
             } catch (Exception $e) {
-                $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($this->stripStatement($e->getMessage())));
+                $this->logError("Payment for order ID $order_id could not be created: " . $this->logText($this->hideToken($this->stripStatement($e->getMessage()), $salt)));
                 throw $this->buyerError('error_invalid_response');
             }
-            $this->logIfDebug("MIA POS response: " . json_encode($response, JSON_PRETTY_PRINT), 'info');
+            $this->logIfDebug("MIA POS response: " . $this->hideToken(json_encode($response, JSON_PRETTY_PRINT), $salt), 'info');
 
             if (!isset($response['paymentId']) || !isset($response['checkoutPage'])) {
                 throw $this->buyerError('error_invalid_response');
@@ -184,7 +186,7 @@ class ControllerExtensionPaymentMia extends Controller
             }
             $this->session->data['mia_order_id'] = $order_id;
 
-            $this->logIfDebug("Payment initiated successfully for order ID: $order_id. Redirecting to: {$response['checkoutPage']}", 'info');
+            $this->logIfDebug($this->hideToken("Payment initiated successfully for order ID: $order_id. Redirecting to: {$response['checkoutPage']}", $salt), 'info');
 
             // Redirect to payment page
             $this->response->redirect($response['checkoutPage']);
@@ -194,10 +196,10 @@ class ControllerExtensionPaymentMia extends Controller
             // too does not stop the answer.
             if ($e instanceof Exception && $e->getCode() === self::BUYER_ERROR) {
                 $error_message = $e->getMessage();
-                $this->logSafely("Payment error for order ID: $order_id - " . $this->stripStatement($error_message), false);
+                $this->logSafely("Payment error for order ID: $order_id - " . $this->hideToken($this->stripStatement($error_message), $salt), false);
             } else {
                 $error_message = $this->language->get('error_payment_start');
-                $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($this->stripStatement($e->getMessage())));
+                $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($this->hideToken($this->stripStatement($e->getMessage()), $salt)));
             }
             if (!$orderBusy) {
                 // Not while another request holds the order: the note would wait for the lock once more.
@@ -205,7 +207,7 @@ class ControllerExtensionPaymentMia extends Controller
                     $this->recordPaymentStartFailure($order_id, $error_message);
                 } catch (Throwable $noteError) {
                     // Nothing stops the buyer's failure page.
-                    $this->logSafely("Order ID $order_id: the failed payment start could not be recorded: " . $this->logText($this->stripStatement($noteError->getMessage())));
+                    $this->logSafely("Order ID $order_id: the failed payment start could not be recorded: " . $this->logText($this->hideToken($this->stripStatement($noteError->getMessage()), $salt)));
                 }
             }
 
@@ -1237,6 +1239,15 @@ class ControllerExtensionPaymentMia extends Controller
             }
         }
         return json_encode($summary);
+    }
+
+    /**
+     * A text with the return token of a payment replaced by "[token]": an API error can echo the success and
+     * fail URLs, which carry it, and anybody who reads the log could then return as the buyer.
+     */
+    private function hideToken($text, $token)
+    {
+        return $token === '' ? (string)$text : str_ireplace($token, '[token]', (string)$text);
     }
 
     /**
