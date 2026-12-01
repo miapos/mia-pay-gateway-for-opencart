@@ -272,7 +272,7 @@ class ControllerExtensionPaymentMia extends Controller
             try {
                 $isSignatureValid = $this->verifySignature($sdk, $resultStr, $callbackData['signature']);
             } catch (Exception $e) {
-                $this->logIfDebug("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+                $this->logError("MIA POS callback: the signature could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
                 http_response_code(503);
                 echo 'Signature check failed, retry later';
                 return;
@@ -361,7 +361,7 @@ class ControllerExtensionPaymentMia extends Controller
             $this->logIfDebug("MIA POS callback successfully processed for order ID: $orderId, payId: $payId");
             echo 'OK';
         } catch (Throwable $e) {
-            $this->logIfDebug("Mia Pos callback processing error, message: " . $this->logText($e->getMessage()), 'error');
+            $this->logError("MIA POS callback processing error, MIA POS will retry: " . $this->logText($e->getMessage()));
             http_response_code(500);
             echo 'Internal server error';
         }
@@ -625,13 +625,13 @@ class ControllerExtensionPaymentMia extends Controller
         try {
             $payment = $sdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logIfDebug("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+            $this->logError("MIA POS callback: status of payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
             return [503, 'Payment status check failed, retry later'];
         }
 
         $status = $this->paymentStatus($payment);
         if ($status !== $this->p_success && !$this->isFailedStatus($status)) {
-            $this->logIfDebug("MIA POS callback: payment $payId for order ID $orderId is not finished in MIA POS yet (status '$status'), MIA POS will retry", 'error');
+            $this->logError("MIA POS callback: payment $payId for order ID $orderId is not finished in MIA POS yet (status '" . $this->logText($status) . "'), MIA POS will retry");
             return [503, 'Payment not confirmed yet, retry later'];
         }
         if ($status !== $this->p_success) {
@@ -677,13 +677,13 @@ class ControllerExtensionPaymentMia extends Controller
         try {
             $payment = $sdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logIfDebug("MIA POS callback: status of earlier payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()), 'error');
+            $this->logError("MIA POS callback: status of earlier payment $payId for order ID $orderId could not be checked, MIA POS will retry: " . $this->logText($e->getMessage()));
             return [503, 'Payment status check failed, retry later'];
         }
 
         $apiStatus = $this->paymentStatus($payment);
         if ($apiStatus !== $this->p_success && !$this->isFailedStatus($apiStatus)) {
-            $this->logIfDebug("MIA POS callback: earlier payment $payId for order ID $orderId is not finished in MIA POS yet (status '$apiStatus'), MIA POS will retry", 'error');
+            $this->logError("MIA POS callback: earlier payment $payId for order ID $orderId is not finished in MIA POS yet (status '" . $this->logText($apiStatus) . "'), MIA POS will retry");
             return [503, 'Payment not confirmed yet, retry later'];
         }
         if ($apiStatus !== $this->p_success) {
