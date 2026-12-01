@@ -462,8 +462,10 @@ class ControllerExtensionPaymentMia extends Controller
      * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
      * order's current payment only. An API error, an answer without a known status or an answer for another
      * order, terminal or amount change nothing. A token that does not match, an API error and a successful
-     * payment that did not complete the order show the neutral "being processed" message: a buyer who has paid
-     * does not pay again. The other answers show the verification error.
+     * payment that did not complete the order otherwise than by not matching it show the neutral "being
+     * processed" message: a buyer who has paid does not pay again. The other answers show the verification
+     * error, a successful payment that does not match the order with a line for the shop whatever the debug
+     * setting.
      */
     private function processRouteUrl($type)
     {
@@ -566,6 +568,15 @@ class ControllerExtensionPaymentMia extends Controller
                 // Not an error for the buyer: the callback is updating the order right now, or has paid it.
                 $this->logIfDebug("{$type} URL: order ID $orderId is being updated by another request ($outcome)", 'info');
                 $this->redirectWithError('checkout/checkout', 'text_payment_processing');
+                return;
+            }
+            if ($outcome === 'mismatch') {
+                // A successful payment for another amount, terminal, order or currency: the callback refuses it too,
+                // so the order does not complete by itself. The buyer gets the verification error and the shop, from
+                // the log whatever the debug setting, reconciles the payment by hand.
+                $differ = $this->paymentDifferences($paymentStatus, $payId, $orderInfo);
+                $this->logError("{$type} URL: payment $payId of order ID $orderId is successful in MIA POS but does not match the order (differing: " . ($differ ? implode(', ', $differ) : 'unknown') . "), order not changed; the shop must check the payment");
+                $this->redirectWithError('checkout/checkout', 'error_payment_verification');
                 return;
             }
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
@@ -929,6 +940,35 @@ class ControllerExtensionPaymentMia extends Controller
             && is_numeric($payment['amount'])
             && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$orderInfo['total'], 2, '.', '')
             && strtoupper((string)$payment['currency']) === 'MDL';
+    }
+
+    /**
+     * The fields of a MIA POS API answer that paymentMatchesOrder() finds different from the order (a missing
+     * field is different): names only, no values.
+     *
+     * @return string[] Of paymentId, orderId, terminalId, amount and currency.
+     */
+    private function paymentDifferences($payment, $payId, $orderInfo)
+    {
+        $payment = is_array($payment) ? $payment : [];
+        $differ = [];
+        if (!isset($payment['paymentId']) || strtolower((string)$payment['paymentId']) !== strtolower((string)$payId)) {
+            $differ[] = 'paymentId';
+        }
+        if (!isset($payment['orderId']) || (string)$payment['orderId'] !== (string)$orderInfo['order_id']) {
+            $differ[] = 'orderId';
+        }
+        if (!isset($payment['terminalId']) || (string)$payment['terminalId'] !== (string)$this->config->get('payment_mia_terminal_id')) {
+            $differ[] = 'terminalId';
+        }
+        if (!isset($payment['amount']) || !is_numeric($payment['amount'])
+            || number_format((float)$payment['amount'], 2, '.', '') !== number_format((float)$orderInfo['total'], 2, '.', '')) {
+            $differ[] = 'amount';
+        }
+        if (!isset($payment['currency']) || strtoupper((string)$payment['currency']) !== 'MDL') {
+            $differ[] = 'currency';
+        }
+        return $differ;
     }
 
     /** The MIA POS API answer shows the payment as a payment of this shop's terminal for the order. */
