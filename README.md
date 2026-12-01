@@ -86,10 +86,11 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 - A successful callback is decided under the order lock, from the order as it is at that moment. The staff note with the paying payment is written in the same order history entry as the paid status, and the customer is notified after it, so a second payment of the same order is always recognised, also while the first one is still being applied.
 - A confirmed payment for an order that is already paid without a MIA POS payment in its history (marked paid by hand or by another payment method) also gets the staff note and an error in the log: a possible double payment.
 - The module reads its payment records only from the history entries it writes itself (staff notes not sent to the customer), not from other comments.
+- When the order history names more than one MIA POS payment as paying the order (a status change that did not hold, then a later payment), the last one is the payment that paid the order: a repeated callback of an earlier one gets the staff note for a payment of an order already paid by another payment.
 - A repeated callback with the same failed, expired or pending result, or a reload of the fail page, adds no second history entry and sends the customer no second e-mail.
 - A payment can be started only for an order placed with this payment method. When the order is being updated at that moment, the buyer is asked to try again in a minute. The buyer sees only the module's own texts, never database or mail error details.
 - After a failed fetch of the MIA POS public key, the key is not fetched again for 60 seconds.
-- Callbacks that MIA POS will send again (HTTP 503: the API cannot be reached, the payment is not finished yet, the signature cannot be checked) and processing errors are logged as errors, also with debug logging off.
+- Callbacks that MIA POS will send again (HTTP 503: the API cannot be reached, the payment is not finished yet, the signature cannot be checked), processing errors and callbacks that arrive while the module is not configured (no API settings) are logged as errors, also with debug logging off.
 
 ## Support
 

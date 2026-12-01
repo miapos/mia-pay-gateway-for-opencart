@@ -87,10 +87,11 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 - Un callback de succes este decis sub blocarea comenzii, după comanda așa cum este în acel moment. Nota pentru personal cu plata care achită comanda se scrie în aceeași înregistrare din istoricul comenzii ca statusul de achitare, iar clientul este notificat după ea, astfel o a doua plată a aceleiași comenzi este recunoscută mereu, chiar și cât timp prima se aplică încă.
 - O plată confirmată pentru o comandă deja achitată fără o plată MIA POS în istoric (marcată achitată manual sau prin altă metodă de plată) primește și ea nota pentru personal și o eroare în log: o posibilă plată dublă.
 - Modulul citește înregistrările plăților doar din intrările de istoric pe care le scrie el însuși (note pentru personal, netrimise clientului), nu din alte comentarii.
+- Când istoricul comenzii numește mai multe plăți MIA POS ca plăți care au achitat comanda (o schimbare de status care nu s-a păstrat, apoi o plată ulterioară), ultima este plata care a achitat comanda: un callback repetat al unei plăți anterioare primește nota pentru personal a unei plăți pentru o comandă deja achitată cu altă plată.
 - Un callback repetat cu același rezultat eșuat, expirat sau în așteptare, sau o reîncărcare a paginii de eșec, nu adaugă a doua intrare în istoric și nu trimite clientului al doilea e-mail.
 - O plată poate fi pornită doar pentru o comandă plasată cu această metodă de plată. Când comanda este actualizată chiar în acel moment, cumpărătorul este rugat să încerce din nou peste un minut. Cumpărătorul vede doar textele modulului, niciodată detalii ale erorilor de bază de date sau de e-mail.
 - După o obținere eșuată a cheii publice MIA POS, cheia nu este cerută din nou timp de 60 de secunde.
-- Callback-urile pe care MIA POS le va retrimite (HTTP 503: API-ul nu poate fi accesat, plata nu este încă finalizată, semnătura nu poate fi verificată) și erorile de procesare se scriu în log ca erori, și cu logarea de depanare oprită.
+- Callback-urile pe care MIA POS le va retrimite (HTTP 503: API-ul nu poate fi accesat, plata nu este încă finalizată, semnătura nu poate fi verificată), erorile de procesare și callback-urile primite cât timp modulul nu este configurat (fără setările API) se scriu în log ca erori, și cu logarea de depanare oprită.
 
 ## Suport
 
