@@ -807,7 +807,7 @@ class ControllerExtensionPaymentMia extends Controller
             case 'not_awaiting':
                 return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'order does not wait for payment'));
             case 'mismatch':
-                $this->logError("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText(json_encode($payment)));
+                $this->logError("MIA POS callback: payment $payId is not confirmed by MIA POS as a successful payment of order ID $orderId (terminal, order, amount or currency differ), order not changed. API answer: " . $this->logText($this->paymentSummary($payment)));
                 if ($this->paymentStatus($payment) === $this->p_success) {
                     return $this->unappliedResponse($this->recordUnappliedPayment($orderId, $payId, 'terminal, order, amount or currency differ'));
                 }
@@ -1216,6 +1216,21 @@ class ControllerExtensionPaymentMia extends Controller
     {
         $text = preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string)$text);
         return strlen($text) > self::LOG_MAX_LENGTH ? substr($text, 0, self::LOG_MAX_LENGTH) . '...' : $text;
+    }
+
+    /**
+     * What the error log keeps of a MIA POS API answer: the identifiers and the fields compared with the order,
+     * as JSON. Any data of the payer the API sends stays out.
+     */
+    private function paymentSummary($payment)
+    {
+        $summary = [];
+        foreach (['paymentId', 'orderId', 'status', 'amount', 'currency', 'terminalId'] as $field) {
+            if (is_array($payment) && array_key_exists($field, $payment)) {
+                $summary[$field] = $payment[$field];
+            }
+        }
+        return json_encode($summary);
     }
 
     /**
