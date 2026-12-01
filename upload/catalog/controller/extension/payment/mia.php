@@ -540,7 +540,7 @@ class ControllerExtensionPaymentMia extends Controller
             }
             $paymentStatus = $this->miaSdk->getPaymentStatus($payId);
         } catch (Exception $e) {
-            $this->logIfDebug("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())), 'error');
+            $this->logError("{$type} URL: status of payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())));
             // Not an error: a buyer who has paid may pay again; the callback, retried by MIA POS, completes the order.
             $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
