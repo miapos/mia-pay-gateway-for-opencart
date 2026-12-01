@@ -194,7 +194,7 @@ class ControllerExtensionPaymentMia extends Controller
             // too does not stop the answer.
             if ($e instanceof Exception && $e->getCode() === self::BUYER_ERROR) {
                 $error_message = $e->getMessage();
-                $this->logSafely("Payment error for order ID: $order_id - $error_message", false);
+                $this->logSafely("Payment error for order ID: $order_id - " . $this->stripStatement($error_message), false);
             } else {
                 $error_message = $this->language->get('error_payment_start');
                 $this->logSafely("Payment for order ID $order_id could not be started: " . $this->logText($this->stripStatement($e->getMessage())));
@@ -1276,11 +1276,11 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * Logs an error even with debug off. The message can hold values from a callback (a payment id, for one):
      * control characters are replaced, so a value cannot start a forged log entry. The SQL statement of a
-     * database error is left out (stripStatement()).
+     * database error is left out (cutStatement()).
      */
     private function logError($message)
     {
-        $this->log->write('mia error: ' . $this->logLine($this->stripStatement($message)));
+        $this->log->write('mia error: ' . $this->logLine($this->cutStatement($message)));
     }
 
     /**
@@ -1298,32 +1298,41 @@ class ControllerExtensionPaymentMia extends Controller
                 $this->logIfDebug($message, 'error');
             }
         } catch (Throwable $e) {
-            error_log('mia error: a log entry could not be written: ' . $this->logText($this->stripStatement($e->getMessage())) . '; entry: ' . $this->logLine($this->stripStatement($message)));
+            error_log('mia error: a log entry could not be written: ' . $this->logText($this->stripStatement($e->getMessage())) . '; entry: ' . $this->logLine($this->cutStatement($message)));
         }
     }
 
     /**
-     * A text as it may go to the log without an SQL statement, which can hold the buyer's data and the return
-     * token. OpenCart's database errors carry the statement after the line break that follows "Error No"; the
-     * text is cut there, and then at its first SQL keyword, for errors in another form and for the part of a
-     * syntax error that quotes the statement.
+     * A whole log line without the SQL statement of a database error, which can hold the buyer's data and the
+     * return token: OpenCart's database errors carry the statement after the line break that follows "Error
+     * No", and the line is cut there. Only this cut: the line's own text may hold words such as "update", at
+     * which stripStatement() cuts exception texts where they are logged.
      */
-    private function stripStatement($text)
+    private function cutStatement($text)
     {
         $text = (string)$text;
-        $cut = false;
         $errorNo = strpos($text, 'Error No:');
         $pos = $errorNo === false ? false : stripos($text, '<br', $errorNo);
         if ($pos !== false) {
             $text = substr($text, 0, $pos);
-            $cut = true;
-        }
-        if (preg_match('/\b(?:INSERT|UPDATE|SELECT|DELETE|REPLACE)\b/i', $text, $match, PREG_OFFSET_CAPTURE)) {
-            $text = substr($text, 0, $match[0][1]);
-            $cut = true;
         }
         $text = str_ireplace(['<br />', '<br/>', '<br>'], ' ', $text);
-        return $cut ? rtrim($text) . ' (SQL statement not logged)' : $text;
+        return $pos !== false ? rtrim($text) . ' (SQL statement not logged)' : $text;
+    }
+
+    /**
+     * An exception text as it may go to the log: without the SQL statement of a database error, cut after
+     * "Error No" (cutStatement()) and then at its first SQL keyword, for errors in another form and for the
+     * part of a syntax error that quotes the statement; and without e-mail addresses, as a mail error names
+     * the buyer's.
+     */
+    private function stripStatement($text)
+    {
+        $text = $this->cutStatement($text);
+        if (preg_match('/\b(?:INSERT|UPDATE|SELECT|DELETE|REPLACE)\b/i', $text, $match, PREG_OFFSET_CAPTURE)) {
+            $text = rtrim(substr($text, 0, $match[0][1])) . ' (SQL statement not logged)';
+        }
+        return preg_replace('/[^\s<>\'"]+@[^\s<>\'"]+/', '[e-mail]', $text);
     }
 
     /** A log message on one line: control characters replaced. */
