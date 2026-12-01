@@ -70,6 +70,13 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 - O plată confirmată care nu poate fi aplicată (comanda este închisă sau suma diferă) primește o notă pentru personal în istoricul comenzii; statusul comenzii nu se schimbă.
 - Înregistrările din istoricul comenzii trimise clientului nu mai conțin datele plății MIA POS; detaliile rămân în note pentru personal.
 - Cererile către API expiră după 10 secunde, iar cheia publică MIA POS este păstrată în cache.
+- Dacă cumpărătorul a pornit plata de două ori și a achitat codul QR anterior, acea plată achită comanda cât timp comanda încă așteaptă plata.
+- O plată confirmată pentru o comandă deja achitată cu altă plată este o posibilă plată dublă: comanda nu se schimbă, personalul primește nota „received but not applied (... possible double payment) - check manually”, iar în log se scrie o eroare.
+- Când cumpărătorul revine în timp ce un callback actualizează aceeași comandă, vede mesajul neutru „Plata dvs. este în curs de procesare” în loc de o eroare.
+- Orice callback refuzat înainte de verificarea semnăturii primește același răspuns, ca cel care trimite cererea să nu afle ce comenzi și terminale sunt ale acestui magazin.
+- Pornirea unei plăți noi blochează comanda și o citește din nou: o comandă achitată sau închisă între timp își păstrează statusul și nu se pornește o plată nouă.
+- Refuzurile callback-urilor cu semnătură validă (comandă necunoscută, fără plată MIA POS, altă metodă de plată) și plățile care nu pot fi aplicate se scriu mereu în log ca erori, și cu logarea de depanare oprită.
+- Când o plată nu poate fi pornită, cumpărătorul vede un text fix de eroare; detaliile erorii API ajung doar în log.
 
 ## Suport
 
