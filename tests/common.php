@@ -740,21 +740,42 @@ function h_unapplied_success_cases()
 }
 
 /**
+ * Returns to the success URL whose payment the API shows as not successful, in progress or ended: the order is
+ * left to the callback (see h_redirect_cases()).
+ */
+function h_unconfirmed_success_cases()
+{
+    return array('r_api_expired', 'r_api_pending', 'r_api_pending_order_failed_not_reopened', 'r_earlier_payment_expired',
+        'r_earlier_paid_current_pending', 'r_earlier_paid_current_created', 'r_earlier_paid_current_failed');
+}
+
+/**
+ * The answer to a return to the success URL whose payment $payId the API shows with $status, not successful:
+ * the order keeps $orderStatus, no lock is taken, the buyer gets the neutral "being processed" message.
+ */
+function h_unconfirmed_success_answer($payId, $status, $orderStatus = 'pending')
+{
+    return array($orderStatus, array($payId), 'checkout', 'text_payment_processing', true,
+        array('locks' => 0, 'log' => 'payment ' . $payId . ' of order ID 5 is ' . $status . ', order not changed, left to the callback'));
+}
+
+/**
  * Every return above that does not complete the order gets one answer across the lists: the token does not
- * match or cannot be read, an error stops the return, or a successful payment that matches the order is not
- * applied. OpenCart reads its texts from files: a database outage gets the same answer too. CS-Cart reads them
- * from the database: an outage gets the English text, so h_outage_answer_cases() stays a list of its own
- * there.
+ * match or cannot be read, an error stops the return, a successful payment that matches the order is not
+ * applied, or the payment of a return to the success URL is not successful. OpenCart reads its texts from
+ * files: a database outage gets the same answer too. CS-Cart reads them from the database: an outage gets the
+ * English text, so h_outage_answer_cases() stays a list of its own there.
  */
 function h_all_neutral_answer_cases($plugin)
 {
     $all = array_merge(h_neutral_redirect_cases($plugin), h_exception_answer_cases(), h_unapplied_success_cases(),
-        $plugin === 'opencart' ? h_outage_answer_cases() : array());
+        h_unconfirmed_success_cases(), $plugin === 'opencart' ? h_outage_answer_cases() : array());
     return array_values(array_unique($all));
 }
 
 /**
- * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. 'one_token': every
+ * The buyer's return. 'url': success (default) | fail, the URL returned to. 'token': current | earlier | a
+ * literal | array. 'one_token': every
  * payment of the order was saved with the order's one token (h_saved_token()); 'token_secret': the secret key
  * that token was computed with, before the shop's key changed to H_SECRET. Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
@@ -764,7 +785,7 @@ function h_all_neutral_answer_cases($plugin)
 function h_redirect_cases()
 {
     $okApi = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
-    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true, 'order' => 5, 'token' => 'current');
+    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true, 'order' => 5, 'token' => 'current', 'url' => 'success');
     $c = array();
     $c['r_genuine_success'] = array($base, array('paid', array(H_P_VIC), 'success', null));
     // A token that does not match: one neutral answer, "your payment is being processed" (CS-Cart also for the
@@ -800,14 +821,24 @@ function h_redirect_cases()
         array('log' => 'could not be checked, order not changed: cURL error', 'errlog' => 'could not be checked, order not changed: cURL error')));
     $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
     $c['r_api_answer_without_status'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    // The payment is not successful (yet): on the success URL the order is not changed and the buyer gets the
+    // neutral "being processed" message (h_unconfirmed_success_cases()), the callback completes or fails the
+    // order; the fail URL fails the order, or sets it to pending while the payment is in progress.
+    $failed = array('opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed'), 'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5));
-    $c['r_api_expired'] = array($s, array('opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed'), 'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed')));
+    $c['r_api_expired'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'EXPIRED'));
+    $s['url'] = 'fail';
+    $c['r_fail_url_api_expired'] = array($s, $failed);
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'paid';
     $c['r_api_expired_order_paid'] = array($s, array('paid', array(), 'success', null));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'cancelled';
     $c['r_api_expired_order_cancelled'] = array($s, array('cancelled', array(), 'checkout', 'error_payment_verification'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
-    $c['r_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
+    $c['r_api_pending'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'PENDING'));
+    $s['url'] = 'fail';
+    $c['r_fail_url_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
+    $s['url'] = 'success'; $s['status'] = 'failed';
+    $c['r_api_pending_order_failed_not_reopened'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'PENDING', 'failed'));
     // The API shows the payment as successful for another amount, terminal or order: the callback refuses it
     // too, so the order does not complete by itself. The verification error, the order not changed, and with
     // debug off a line for the shop that names the payment, the order and the field that differs (CS-Cart: in
@@ -850,7 +881,7 @@ function h_redirect_cases()
         'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Your payment is being processed. The order status will be updated shortly.'),
     ));
     // A reload of the fail page: no second history entry, no second mail.
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'failed';
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'failed'; $s['url'] = 'fail';
     $c['r_api_expired_order_already_failed'] = array($s, array(
         'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', true, array('new_rows' => 0)),
         'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', true),
@@ -863,7 +894,9 @@ function h_redirect_cases()
     // gave each payment a random one (CS-Cart keeps only the latest token).
     $two = $base; $two['payments'] = array(H_P_OLD, H_P_VIC); $two['token'] = 'earlier';
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
-    $c['r_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    $c['r_earlier_payment_expired'] = array($s, array('opencart' => h_unconfirmed_success_answer(H_P_OLD, 'EXPIRED'), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    $s['url'] = 'fail';
+    $c['r_fail_url_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['r_earlier_payment_success'] = array($s, array('opencart' => array('paid', array(H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
     // With one token per order, the link of an earlier payment carries the token of the current one: the return
@@ -875,6 +908,17 @@ function h_redirect_cases()
     // saved with them, not one computed from the new key, so it is still accepted and checks the current payment.
     $s['token_secret'] = 'harness-secret-before-change';
     $c['r_secret_changed_saved_token_still_accepted'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
+    // Two payments of the order were live and the buyer paid the earlier one, while the current one, which the
+    // one token leads to, is in progress or ended: on the success URL the order is not changed and the buyer gets
+    // the neutral message, the callback of the paid payment completes the order. The fail URL answers by the
+    // current payment as before.
+    foreach (array('PENDING', 'CREATED', 'FAILED') as $status) {
+        $s = $two; $s['one_token'] = true;
+        $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, $status, 150.75, H_T_VIC, 5));
+        $c['r_earlier_paid_current_' . strtolower($status)] = array($s, h_unconfirmed_success_answer(H_P_VIC, $status));
+        $s['url'] = 'fail';
+        $c['r_fail_url_earlier_paid_current_' . strtolower($status)] = array($s, $status === 'FAILED' ? $failed : array('pending', array(H_P_VIC), 'checkout', null));
+    }
     // The buyer returns from the current payment while another payment of the order has just paid
     // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
     // "being processed" page. Extras (index 5) as for callbacks.
@@ -934,18 +978,18 @@ function h_redirect_cases()
             'redirect_url' => 'checkout/checkout', 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL')),
     ));
     // Of the API answer, the logs (CS-Cart's event log included) keep the identifiers and the fields compared
-    // with the order only, not the data of the payer the API may send: on the return that pays, fails or
-    // re-opens the order, with debug logging on.
+    // with the order only, not the data of the payer the API may send: on the return that pays (success URL),
+    // fails or re-opens the order (fail URL), with debug logging on.
     $payer = array('payerName' => H_PAYER, 'payerIban' => H_PAYER . '_IBAN');
     $x = array('log' => 'Payment status response: {"paymentId":"' . H_P_VIC . '","orderId":"5","status":"', 'nowhere' => H_PAYER);
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5) + $payer);
     $c['r_paid_api_answer_logged_without_payer'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, $x));
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5) + $payer);
+    $s = $base; $s['url'] = 'fail'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5) + $payer);
     $c['r_expired_api_answer_logged_without_payer'] = array($s, array(
         'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', false, $x),
         'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', false, $x),
     ));
-    $s = $base; $s['status'] = 'failed'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5) + $payer);
+    $s = $base; $s['url'] = 'fail'; $s['status'] = 'failed'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5) + $payer);
     $c['r_pending_api_answer_logged_without_payer'] = array($s, array('pending', array(H_P_VIC), 'checkout', null, false, $x));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;

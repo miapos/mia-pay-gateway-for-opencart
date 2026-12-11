@@ -1,8 +1,8 @@
 <?php
 // Runs one scenario through the real OpenCart catalog controller with a stubbed OpenCart registry, order
 // model, database and API client: a callback (callback(), php://input carries the body), a buyer's return
-// (r_* cases, success()), a payment start (p_* cases, pay()), for case __sign__ the sign strings of
-// h_sign_vectors(), or for case __contract__ what the module makes of the bodies of h_contract_bodies().
+// (r_* cases, success() or fail()), a payment start (p_* cases, pay()), for case __sign__ the sign strings
+// of h_sign_vectors(), or for case __contract__ what the module makes of the bodies of h_contract_bodies().
 // Usage: php opencart_case.php <module tree> <case> <out json>
 require __DIR__ . '/common.php';
 
@@ -598,7 +598,7 @@ if ($isPay) {
     $registry->get('session')->data['order_id'] = $GLOBALS['H']['order'];
     $controller->pay();
 } elseif ($isRedirect) {
-    $controller->success();
+    $controller->{$state['url']}();
 } else {
     $controller->callback();
 }
