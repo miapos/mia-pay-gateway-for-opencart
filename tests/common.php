@@ -168,11 +168,16 @@ function h_return_token($terminal, $orderId, $secret)
 
 /**
  * The token the order keeps for the i-th payment started for order 5: h_token(i), or, for a state with
- * 'one_token' (one token per order, as the module computes it), the order's token for every payment.
+ * 'one_token' (one token per order, as the module computes it), the order's token for every payment, computed
+ * with the secret key 'token_secret' when the state has one (the shop's key when the payments were started),
+ * otherwise with H_SECRET.
  */
 function h_saved_token(array $state, $i)
 {
-    return empty($state['one_token']) ? h_token($i) : h_return_token(H_T_VIC, 5, H_SECRET);
+    if (empty($state['one_token'])) {
+        return h_token($i);
+    }
+    return h_return_token(H_T_VIC, 5, isset($state['token_secret']) ? $state['token_secret'] : H_SECRET);
 }
 
 /**
@@ -750,7 +755,8 @@ function h_all_neutral_answer_cases($plugin)
 
 /**
  * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. 'one_token': every
- * payment of the order was saved with the order's one token (h_saved_token()). Expectation:
+ * payment of the order was saved with the order's one token (h_saved_token()); 'token_secret': the secret key
+ * that token was computed with, before the shop's key changed to H_SECRET. Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
  * apply to.
@@ -865,6 +871,10 @@ function h_redirect_cases()
     $s = $two; $s['one_token'] = true;
     $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
     $c['r_one_token_return_checks_current_payment'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
+    // The shop's secret key changed after the payments were started: the return is checked against the token
+    // saved with them, not one computed from the new key, so it is still accepted and checks the current payment.
+    $s['token_secret'] = 'harness-secret-before-change';
+    $c['r_secret_changed_saved_token_still_accepted'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
     // The buyer returns from the current payment while another payment of the order has just paid
     // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
     // "being processed" page. Extras (index 5) as for callbacks.
