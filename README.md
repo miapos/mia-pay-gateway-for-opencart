@@ -73,6 +73,7 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 
 - When the buyer starts the payment for the same order again (presses the pay button twice or pays from a second tab), the module sends MIA POS the same request, so while the earlier payment can still be paid the buyer gets that payment instead of a second one. This needs a MIA POS server that supports repeated requests; an older one creates a new payment, as before.
 - The return links carry one token per order, computed from the secret key, the terminal and the order. The links of the order's earlier payments lead to the check of its current payment, no longer of the earlier payment itself; a paid earlier payment still pays the order through its callback.
+- A return to the success page while the payment is not confirmed yet shows "Your payment is being processed" and does not change the order: the callback updates it. The return to the fail page works as before.
 
 ### 1.0.1
 
