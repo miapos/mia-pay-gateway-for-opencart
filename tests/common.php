@@ -5,6 +5,8 @@
 
 define('H_T_VIC', 'TVIC0001');
 define('H_T_ATT', 'TATT0002');
+// The merchant secret key of the harness shop's payment settings.
+define('H_SECRET', 's1');
 define('H_P_VIC', '11111111-1111-4111-8111-111111111111');
 define('H_P_ATT', '22222222-2222-4222-8222-222222222222');
 define('H_P_OLD', '33333333-3333-4333-8333-333333333333');
@@ -152,6 +154,25 @@ function h_forgery($kind)
 function h_token($i)
 {
     return md5('harness-token-' . $i);
+}
+
+/**
+ * The return token the module puts in the success and fail URLs of every payment of an order, computed here
+ * independently of the module: HMAC-SHA256 with the shop's secret key over the terminal and the order, the
+ * first 32 hex characters.
+ */
+function h_return_token($terminal, $orderId, $secret)
+{
+    return substr(hash_hmac('sha256', 'mia-pos-return-token|' . $terminal . '|' . $orderId, $secret), 0, 32);
+}
+
+/**
+ * The token the order keeps for the i-th payment started for order 5: h_token(i), or, for a state with
+ * 'one_token' (one token per order, as the module computes it), the order's token for every payment.
+ */
+function h_saved_token(array $state, $i)
+{
+    return empty($state['one_token']) ? h_token($i) : h_return_token(H_T_VIC, 5, H_SECRET);
 }
 
 /**
@@ -675,7 +696,7 @@ function h_cases()
 function h_neutral_redirect_cases($plugin)
 {
     // A token that cannot be read gets the same answer. CS-Cart keeps the token of the latest payment only: the
-    // return from an earlier payment is one of them.
+    // return from an earlier payment with a token of its own (a version before 1.0.2) is one of them.
     $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer', 'r_token_read_fails');
     return $plugin === 'cscart'
         ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success'))
@@ -728,7 +749,8 @@ function h_all_neutral_answer_cases($plugin)
 }
 
 /**
- * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
+ * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. 'one_token': every
+ * payment of the order was saved with the order's one token (h_saved_token()). Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
  * apply to.
@@ -831,12 +853,18 @@ function h_redirect_cases()
     $s = $base; $s['lock'] = 'concurrent_paid';
     $c['r_concurrent_request_paid_it'] = array($s, array('paid', array(H_P_VIC), 'checkout', 'text_payment_processing', true,
         array('note' => 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', 'notes_count' => 1)));
-    // The buyer returns from an earlier payment of the order (CS-Cart keeps only the latest token).
+    // The buyer returns from an earlier payment of the order with a token of its own, as versions before 1.0.2
+    // gave each payment a random one (CS-Cart keeps only the latest token).
     $two = $base; $two['payments'] = array(H_P_OLD, H_P_VIC); $two['token'] = 'earlier';
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['r_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['r_earlier_payment_success'] = array($s, array('opencart' => array('paid', array(H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    // With one token per order, the link of an earlier payment carries the token of the current one: the return
+    // checks the order's current (latest) payment, not the earlier one.
+    $s = $two; $s['one_token'] = true;
+    $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_one_token_return_checks_current_payment'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
     // The buyer returns from the current payment while another payment of the order has just paid
     // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
     // "being processed" page. Extras (index 5) as for callbacks.
@@ -945,9 +973,9 @@ function h_redirect_case($name)
     $state = $cases[$name][0];
     $n = count($state['payments']);
     if ($state['token'] === 'current') {
-        $token = h_token($n - 1);
+        $token = h_saved_token($state, $n - 1);
     } elseif ($state['token'] === 'earlier') {
-        $token = h_token(0);
+        $token = h_saved_token($state, 0);
     } else {
         $token = $state['token'];
     }
@@ -975,9 +1003,10 @@ function h_redirect_expect($name, $plugin)
 /**
  * Payment start for order 5 (CS-Cart processPaymentRequest, OpenCart pay()). 'create': throw (default) | ok |
  * error_with_details (the API error text holds a URL and a marker) | error_echoing_urls (the API error text
- * holds the success and fail URLs of the request). Expectation: (status, createPayment calls,
- * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not
- * apply to.
+ * holds the success and fail URLs of the request). 'order': the order the payment starts for, instead of 5.
+ * 'secret': the shop's secret key, instead of H_SECRET. 'one_token': as in h_redirect_cases(). Expectation:
+ * (status, createPayment calls, optional extras, see h_extras_ok()); per plugin where they differ, null for a
+ * plugin the case does not apply to.
  */
 function h_pay_cases()
 {
@@ -1078,7 +1107,43 @@ function h_pay_cases()
     $c['p_guest_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
     $s = $base; $s['create'] = 'ok';
     $c['p_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
+    // One return token per order, the HMAC of h_return_token(): pressing "Pay" again for the order sends the same
+    // request (h_pay_pairs()), which MIA POS answers with the earlier payment while it can still be paid. The
+    // first press for a new order, the next one while the order waits for that payment (the same payment comes
+    // back); another order and another secret key give other tokens.
+    $token = h_return_token(H_T_VIC, 5, H_SECRET);
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok';
+    $c['p_order_started'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => $token)));
+    $s = $base; $s['payments'] = array(H_P_NEW); $s['one_token'] = true; $s['create'] = 'ok';
+    $c['p_order_started_again'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => $token)));
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok'; $s['order'] = 6;
+    $c['p_other_order_started'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => h_return_token(H_T_VIC, 6, H_SECRET))));
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok'; $s['secret'] = 'harness-other-secret';
+    $c['p_order_started_with_other_secret'] = array($s, array('pending', 1, array('recorded' => true,
+        'return_token' => h_return_token(H_T_VIC, 5, 'harness-other-secret'))));
+    // Without the secret key no payment starts, and the buyer gets a text of the module (CS-Cart: not
+    // configured; OpenCart: its API client is not set up without the key).
+    $s = $base; $s['create'] = 'ok'; $s['secret'] = '';
+    $c['p_no_secret_key_no_payment'] = array($s, array(
+        'cscart' => array('pending', 0, array('shown' => 'error_configuration', 'recorded' => false, 'no_changes' => true)),
+        'opencart' => array('pending', 0, array('shown' => 'error_sdk_initialization', 'recorded' => false, 'no_changes' => true)),
+    ));
     return $c;
+}
+
+/**
+ * Pairs of payment starts of h_pay_cases(), each run in a PHP process of its own, as two presses of "Pay" are
+ * two requests: [case, case, true when their createPayment requests must be the same, every field, or false
+ * when the return tokens of their success and fail URLs must differ]. run_plugin.php compares the first
+ * createPayment request of each case.
+ */
+function h_pay_pairs()
+{
+    return array(
+        'p_pair_same_order_same_request' => array('p_order_started', 'p_order_started_again', true),
+        'p_pair_other_order_other_token' => array('p_order_started', 'p_other_order_started', false),
+        'p_pair_other_secret_other_token' => array('p_order_started', 'p_order_started_with_other_secret', false),
+    );
 }
 
 /** Genuine results as ecomm-svc sends them (JSON numbers as Jackson writes them), for the sign-string identity check. */

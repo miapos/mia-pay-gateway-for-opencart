@@ -1,7 +1,8 @@
 <?php
 // Runs every callback, buyer's return and payment start scenario of common.php through the module, each in
-// its own PHP process, and compares the outcome with the expectation. The same file in the CS-Cart and the
-// OpenCart module; a scenario whose expectation for the module is null does not apply to it and is not run.
+// its own PHP process, and compares the outcome with the expectation, and the createPayment requests of the
+// pairs of payment starts of h_pay_pairs() with each other. The same file in the CS-Cart and the OpenCart
+// module; a scenario whose expectation for the module is null does not apply to it and is not run.
 // Usage: php run_plugin.php <cscart|opencart> <module tree>
 require __DIR__ . '/common.php';
 
@@ -50,6 +51,24 @@ function h_lock_names_ok($r, $plugin)
     return true;
 }
 
+/** The return token in a success or fail URL (its salt parameter), or null when it has none. */
+function h_url_token($url)
+{
+    return preg_match('/[?&]salt=([^&#]*)/', (string)$url, $m) ? $m[1] : null;
+}
+
+/** The names of the fields whose values differ between two requests. */
+function h_differing_fields(array $a, array $b)
+{
+    $fields = array();
+    foreach (array_unique(array_merge(array_keys($a), array_keys($b))) as $field) {
+        if (!array_key_exists($field, $a) || !array_key_exists($field, $b) || $a[$field] !== $b[$field]) {
+            $fields[] = $field;
+        }
+    }
+    return $fields;
+}
+
 /** Order history the customer is sent carries no MIA POS payment data (OpenCart notify = true). */
 function h_customer_notes_clean($r)
 {
@@ -77,7 +96,8 @@ function h_customer_notes_clean($r)
  * released: the order lock was taken and no lock is left held; rebuilds: the order rebuilt from a cart
  * (CS-Cart); cart_users: the buyers whose cart was read (CS-Cart); method_loads: payment methods loaded
  * (CS-Cart); token_nowhere: the return token of the payment start is in no log, nothing the buyer is shown and
- * no order history entry. Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
+ * no order history entry; return_token: the token the success and fail URLs of every createPayment request
+ * carry, and the payment is saved with (a saved payment required when recorded is true). Checked for every case: no log, nothing the buyer is shown and no order history entry holds the
  * statement of a database error (the buyer's e-mail and the token in it) or the buyer's e-mail from a mail error.
  */
 function h_extras_ok($r, $x, $plugin)
@@ -161,6 +181,21 @@ function h_extras_ok($r, $x, $plugin)
     $everything = $logs . $r['errlog'] . $shown . $staff . json_encode($r['customer_notes']);
     if (isset($x['nowhere']) && strpos($everything, $x['nowhere']) !== false) {
         $bad[] = 'a log, the buyer or the order history gets ' . $x['nowhere'];
+    }
+    if (isset($x['return_token'])) {
+        $urlTokens = array();
+        foreach (isset($r['create_payloads']) ? $r['create_payloads'] : array() as $payload) {
+            foreach (array('successUrl', 'failUrl') as $field) {
+                $urlTokens[] = h_url_token(isset($payload[$field]) ? $payload[$field] : '');
+            }
+        }
+        if (array_values(array_unique($urlTokens, SORT_REGULAR)) !== array($x['return_token'])) {
+            $bad[] = 'return tokens in the URLs ' . json_encode($urlTokens);
+        }
+        $saved = isset($r['saved_tokens']) ? $r['saved_tokens'] : array();
+        if (($saved && array_values(array_unique($saved)) !== array($x['return_token'])) || (!$saved && !empty($x['recorded']))) {
+            $bad[] = 'return tokens saved ' . json_encode($saved);
+        }
     }
     if (!empty($x['token_nowhere'])) {
         $token = isset($r['start_token']) ? (string)$r['start_token'] : '';
@@ -301,6 +336,7 @@ $views = array_unique(array_values($allNeutral));
 h_report(count($allNeutral) === count(h_all_neutral_answer_cases($plugin)) && count($views) === 1, 'r_all_neutral_answers_identical',
     count($views) . ' distinct answer(s) for ' . count($allNeutral) . ' cases', json_encode($allNeutral));
 
+$payResults = array();
 foreach (array_keys(h_pay_cases()) as $name) {
     $e = h_pay_expect($name, $plugin);
     if ($e === null) {
@@ -308,10 +344,37 @@ foreach (array_keys(h_pay_cases()) as $name) {
     }
     $ran['payment']++;
     list($r, $stdout) = h_run($runner, $dir, $name);
+    $payResults[$name] = $r;
     list($xOk, $xBad) = is_array($r) ? h_extras_ok($r, isset($e[2]) ? $e[2] : array(), $plugin) : array(false, '');
     $ok = is_array($r) && $r['error'] === null && $r['status'] === $e[0] && (int)$r['create_calls'] === $e[1] && $xOk;
     h_report($ok, $name, sprintf('%s createPayment=%s', is_array($r) ? $r['status'] : '?', is_array($r) ? $r['create_calls'] : '?'),
         sprintf('(expected %s %d) %s %s %s', $e[0], $e[1], $xBad, is_array($r) ? $r['error'] : '', $stdout));
+}
+
+// Two presses of "Pay" are two requests: each case of a pair ran in a process of its own above, and their first
+// createPayment requests are compared (h_pay_pairs()).
+$ran['pair'] = 0;
+foreach (h_pay_pairs() as $check => $pair) {
+    list($a, $b, $same) = $pair;
+    if (h_pay_expect($a, $plugin) === null || h_pay_expect($b, $plugin) === null) {
+        continue;
+    }
+    $ran['pair']++;
+    $pa = isset($payResults[$a]['create_payloads'][0]) ? $payResults[$a]['create_payloads'][0] : null;
+    $pb = isset($payResults[$b]['create_payloads'][0]) ? $payResults[$b]['create_payloads'][0] : null;
+    if (!is_array($pa) || !is_array($pb)) {
+        h_report(false, $check, 'no createPayment request', '');
+        continue;
+    }
+    if ($same) {
+        $ok = $pa === $pb;
+        h_report($ok, $check, $ok ? 'the same request' : 'differing: ' . implode(', ', h_differing_fields($pa, $pb)), '');
+        continue;
+    }
+    $ta = array(h_url_token($pa['successUrl']), h_url_token($pa['failUrl']));
+    $tb = array(h_url_token($pb['successUrl']), h_url_token($pb['failUrl']));
+    $ok = !in_array(null, array_merge($ta, $tb), true) && $ta[0] !== $tb[0] && $ta[1] !== $tb[1];
+    h_report($ok, $check, $ok ? 'other return tokens' : 'the same or no return token', '');
 }
 
 // Every scenario runs for at least one of the two modules: one with a null expectation for both runs nowhere.
@@ -325,6 +388,6 @@ foreach (array('h_expect' => h_cases(), 'h_redirect_expect' => h_redirect_cases(
 }
 h_report(!$nowhere, 'every_case_runs_for_a_module', $nowhere ? 'not run: ' . implode(', ', $nowhere) : 'yes', '');
 
-printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 4 same-answer + %d payment start + 1 coverage checks)\n", $plugin, PHP_VERSION, $pass, $fail,
-    $ran['callback'], $ran['return'], $ran['payment']);
+printf("%s on PHP %s: %d passed, %d failed (%d callback + %d return + 4 same-answer + %d payment start + %d same-request + 1 coverage checks)\n", $plugin, PHP_VERSION,
+    $pass, $fail, $ran['callback'], $ran['return'], $ran['payment'], $ran['pair']);
 exit($fail ? 1 : 0);

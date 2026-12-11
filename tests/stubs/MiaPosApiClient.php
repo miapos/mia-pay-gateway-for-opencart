@@ -10,15 +10,17 @@ class MiaPosApiClient
     public function createPayment($token, $paymentData)
     {
         $GLOBALS['H']['create_calls'] = isset($GLOBALS['H']['create_calls']) ? $GLOBALS['H']['create_calls'] + 1 : 1;
+        // The request as the module sends it, and the return token of its success URL.
+        $GLOBALS['H']['create_payloads'][] = $paymentData;
+        if (preg_match('/[?&]salt=([0-9a-fA-F]+)/', (string)$paymentData['successUrl'], $m)) {
+            $GLOBALS['H']['start_token'] = $m[1];
+        }
         $mode = isset($GLOBALS['H']['create']) ? $GLOBALS['H']['create'] : 'throw';
         if ($mode === 'ok') {
             return array('paymentId' => H_P_NEW, 'checkoutPage' => 'https://checkout.invalid/' . H_P_NEW);
         }
         if ($mode === 'error_echoing_urls') {
             // A validation answer that quotes the request's URLs, with the return token in them.
-            if (preg_match('/[?&]salt=([0-9a-fA-F]+)/', (string)$paymentData['successUrl'], $m)) {
-                $GLOBALS['H']['start_token'] = $m[1];
-            }
             throw new Exception("HTTP Error: 400, Response: {\"errorCode\":\"VALIDATION_ERROR\",\"errorMessage\":\"Field 'successUrl' with value '"
                 . $paymentData['successUrl'] . "' failed validation/nField 'failUrl' with value '" . $paymentData['failUrl'] . "' failed validation\"}");
         }
