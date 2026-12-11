@@ -2,7 +2,7 @@
 
 Accept payments in your OpenCart store through the MIA POS payment system.
 
-Version 1.0.1
+Version 1.0.2
 
 ## Description
 
@@ -68,6 +68,11 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 4. Verify the processing of callback notifications.
 
 ## Changelog
+
+### 1.0.2
+
+- When the buyer starts the payment for the same order again (presses the pay button twice or pays from a second tab), the module sends MIA POS the same request, so while the earlier payment can still be paid the buyer gets that payment instead of a second one. This needs a MIA POS server that supports repeated requests; an older one creates a new payment, as before.
+- The return links carry one token per order, computed from the secret key, the terminal and the order. The links of the order's earlier payments lead to the check of its current payment, no longer of the earlier payment itself; a paid earlier payment still pays the order through its callback.
 
 ### 1.0.1
 

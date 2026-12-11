@@ -2,7 +2,7 @@
 
 Acceptați plăți în magazinul dvs. OpenCart prin sistemul de plăți MIA POS.
 
-Versiunea 1.0.1
+Versiunea 1.0.2
 
 ## Descriere
 
@@ -69,6 +69,11 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 4. Verificați procesarea notificărilor de tip callback.
 
 ## Istoricul versiunilor
+
+### 1.0.2
+
+- Când cumpărătorul pornește din nou plata aceleiași comenzi (apasă de două ori butonul de plată sau plătește dintr-o a doua filă), modulul trimite către MIA POS aceeași cerere, astfel încât, cât timp plata anterioară încă poate fi achitată, cumpărătorul primește acea plată în loc de una nouă. Pentru aceasta este nevoie de un server MIA POS care acceptă cererile repetate; unul mai vechi creează o plată nouă, ca înainte.
+- Linkurile de revenire poartă un singur token pe comandă, calculat din cheia secretă, terminal și comandă. Linkurile plăților anterioare ale comenzii duc la verificarea plății ei curente, nu a plății anterioare înseși; o plată anterioară achitată achită în continuare comanda prin callback-ul ei.
 
 ### 1.0.1
 
