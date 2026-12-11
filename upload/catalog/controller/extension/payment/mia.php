@@ -477,17 +477,18 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * The buyer's return to the success or fail URL. The token in the URL is the order's one token
      * (returnToken()), saved with each payment started for the order: the links of the order's earlier payments
-     * carry it too, and the return checks the latest payment saved with it, the order's current one. A buyer who
-     * paid an earlier QR gets the order completed by that payment's callback. The token is checked before
-     * anything about the order is read, so a guessed order number tells nothing. Only an order paid with MIA POS
-     * that still waits for payment is changed, and only by what the MIA POS API answers for the payment of that
-     * token: paid when the API shows a successful payment of this shop's terminal for this order, its total and
-     * MDL; failed or pending by the order's current payment only. An API error, an answer without a known
-     * status or an answer for another order, terminal or amount change nothing. A token that does not match,
-     * an API error and a successful payment that did not complete the order otherwise than by not matching it
-     * show the neutral "being processed" message: a buyer who has paid does not pay again. The other answers
-     * show the verification error, a successful payment that does not match the order with a line for the shop
-     * whatever the debug setting.
+     * carry it too, and the return checks the latest payment saved with it, the order's current one unless the
+     * terminal or the secret key changed since. A buyer who paid an earlier QR gets the order completed by that
+     * payment's callback. The token is checked before anything about the order is read, so a guessed order
+     * number tells nothing. Only an order paid with MIA POS that still waits for payment is changed, and only by
+     * what the MIA POS API answers for the payment of that token: paid when the API shows a successful payment of
+     * this shop's terminal for this order, its total and MDL; failed or pending by the order's current payment,
+     * on the fail URL only. An API error, an answer without a known status or an answer for another order,
+     * terminal or amount change nothing. A token that does not match, an API error, a payment that is not
+     * successful on the success URL and a successful payment that did not complete the order otherwise than by
+     * not matching it show the neutral "being processed" message: a buyer who has paid does not pay again. The
+     * other answers show the verification error, a successful payment that does not match the order with a line
+     * for the shop whatever the debug setting.
      */
     private function processRouteUrl($type)
     {
@@ -512,9 +513,11 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
         }
-        // The latest payment saved with the token. Every payment of the order has its one token, so this is the
-        // order's current payment; a payment that a version before 1.0.2 started with a random token matches
-        // only its own link.
+        // The latest payment saved with the token: the order's current payment while the terminal and the secret
+        // key stay the same, as every payment of the order then has the order's one token. The payments started
+        // before one of them changed share another token, and the latest of them is matched; a payment that a
+        // version before 1.0.2 started with a random token matches only its own link. $isCurrentPayment tells
+        // whether the payment matched is the current one.
         $payId = null;
         foreach ($startedPayments as $payment) {
             if (hash_equals($payment['salt'], $receivedSalt)) {
@@ -619,6 +622,14 @@ class ControllerExtensionPaymentMia extends Controller
         if (!$this->paymentIsOfOrder($paymentStatus, $payId, $orderInfo)) {
             $this->logIfDebug("{$type} URL: the API answer for payment $payId is not for order ID $orderId, order not changed", 'error');
             $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+            return;
+        }
+        if ($type === 'Success') {
+            // Back from the success page, but the payment is not successful: another payment of the order may have
+            // paid it, or the payment is not confirmed yet. The order is left to the callback, and the buyer, who
+            // may have paid, gets the neutral message.
+            $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId is $status, order not changed, left to the callback", 'info');
+            $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
         if (!$isCurrentPayment) {
