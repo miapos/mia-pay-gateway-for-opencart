@@ -86,7 +86,7 @@ class ControllerExtensionPaymentMia extends Controller
 
         $order_id = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
         $orderBusy = false;
-        // The return token of the payment being started, left out of every text logged here.
+        // The order's return token, left out of every text logged here.
         $salt = '';
         try {
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
@@ -119,8 +119,13 @@ class ControllerExtensionPaymentMia extends Controller
                 throw $this->buyerError('error_sdk_initialization');
             }
 
-            // Random per-payment token for the success and fail URLs: the buyer's return must carry it
-            $salt = bin2hex(random_bytes(16));
+            // The order's one token for the success and fail URLs, which the buyer's return must carry: every
+            // payment start of the order sends MIA POS the same request
+            $salt = $this->returnToken(
+                $this->config->get('payment_mia_terminal_id'),
+                $order_id,
+                $this->config->get('payment_mia_secret_key')
+            );
 
             // Build payment request data
             $payment_data = [
@@ -221,6 +226,21 @@ class ControllerExtensionPaymentMia extends Controller
     private function buyerError($messageKey)
     {
         return new Exception($this->language->get($messageKey), self::BUYER_ERROR);
+    }
+
+    /**
+     * The return token of the order's success and fail URLs: one per order, computed from the shop's secret key,
+     * the terminal and the order, so that every payment start of the order sends MIA POS the same request. It
+     * cannot be computed without the secret key.
+     *
+     * @param string $terminalId The terminal of the module's settings
+     * @param int    $orderId    The order
+     * @param string $secretKey  The merchant's secret key
+     * @return string 32 hexadecimal characters
+     */
+    private function returnToken($terminalId, $orderId, $secretKey)
+    {
+        return substr(hash_hmac('sha256', 'mia-pos-return-token|' . $terminalId . '|' . $orderId, (string)$secretKey), 0, 32);
     }
 
     /**
@@ -455,17 +475,19 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * The buyer's return to the success or fail URL. The token in the URL is random and saved with each
-     * payment started for the order; it is checked before anything about the order is read, so a guessed
-     * order number tells nothing. Only an order paid with MIA POS that still waits for payment is changed,
-     * and only by what the MIA POS API answers for the payment of that token: paid when the API shows a
-     * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
-     * order's current payment only. An API error, an answer without a known status or an answer for another
-     * order, terminal or amount change nothing. A token that does not match, an API error and a successful
-     * payment that did not complete the order otherwise than by not matching it show the neutral "being
-     * processed" message: a buyer who has paid does not pay again. The other answers show the verification
-     * error, a successful payment that does not match the order with a line for the shop whatever the debug
-     * setting.
+     * The buyer's return to the success or fail URL. The token in the URL is the order's one token
+     * (returnToken()), saved with each payment started for the order: the links of the order's earlier payments
+     * carry it too, and the return checks the latest payment saved with it, the order's current one. A buyer who
+     * paid an earlier QR gets the order completed by that payment's callback. The token is checked before
+     * anything about the order is read, so a guessed order number tells nothing. Only an order paid with MIA POS
+     * that still waits for payment is changed, and only by what the MIA POS API answers for the payment of that
+     * token: paid when the API shows a successful payment of this shop's terminal for this order, its total and
+     * MDL; failed or pending by the order's current payment only. An API error, an answer without a known
+     * status or an answer for another order, terminal or amount change nothing. A token that does not match,
+     * an API error and a successful payment that did not complete the order otherwise than by not matching it
+     * show the neutral "being processed" message: a buyer who has paid does not pay again. The other answers
+     * show the verification error, a successful payment that does not match the order with a line for the shop
+     * whatever the debug setting.
      */
     private function processRouteUrl($type)
     {
@@ -490,6 +512,9 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
         }
+        // The latest payment saved with the token. Every payment of the order has its one token, so this is the
+        // order's current payment; a payment that a version before 1.0.2 started with a random token matches
+        // only its own link.
         $payId = null;
         foreach ($startedPayments as $payment) {
             if (hash_equals($payment['salt'], $receivedSalt)) {
@@ -1282,7 +1307,7 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * A text with the return token of a payment replaced by "[token]": an API error can echo the success and
+     * A text with the return token of an order replaced by "[token]": an API error can echo the success and
      * fail URLs, which carry it, and anybody who reads the log could then return as the buyer.
      */
     private function hideToken($text, $token)
