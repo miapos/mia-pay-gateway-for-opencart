@@ -72,8 +72,8 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 
 ### 1.0.2
 
-- Când cumpărătorul pornește din nou plata aceleiași comenzi (apasă de două ori butonul de plată sau plătește dintr-o a doua filă), modulul trimite către MIA POS aceeași cerere, astfel încât, cât timp plata anterioară încă poate fi achitată, cumpărătorul primește acea plată în loc de una nouă. Pentru aceasta este nevoie de un server MIA POS care acceptă cererile repetate; unul mai vechi creează o plată nouă, ca înainte.
-- Linkurile de revenire poartă un singur token pe comandă, calculat din cheia secretă, terminal și comandă. Linkurile plăților anterioare ale comenzii duc la verificarea plății ei curente, nu a plății anterioare înseși; o plată anterioară achitată achită în continuare comanda prin callback-ul ei.
+- Când cumpărătorul pornește din nou plata aceleiași comenzi (apasă de două ori butonul de plată sau plătește dintr-o a doua filă), modulul trimite către MIA POS aceeași cerere, astfel încât, cât timp plata anterioară încă poate fi achitată, cumpărătorul primește acea plată în loc de una nouă. Pentru aceasta este nevoie de un server MIA POS care returnează plata unei cereri repetate; un server fără această regulă creează o plată nouă, ca înainte.
+- Linkurile de revenire poartă un singur token pe comandă, calculat din cheia secretă, terminal și comandă. Revenirea verifică ultima plată a comenzii salvată cu acest token; pe pagina de succes, când aceasta nu este achitată, verifică și până la trei plăți anterioare ale comenzii, începând cu cea mai recentă, iar una achitată finalizează comanda la revenire, ca înainte. O plată anterioară achitată achită în continuare comanda și prin callback-ul ei.
 - Revenirea pe pagina de succes când plata nu este încă confirmată afișează mesajul „Plata dvs. este în curs de procesare” și nu modifică comanda: o actualizează callback-ul. Revenirea pe pagina de eșec funcționează ca înainte.
 
 ### 1.0.1

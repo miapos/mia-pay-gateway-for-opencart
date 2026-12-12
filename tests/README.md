@@ -26,7 +26,8 @@ The last line is `ALL PASSED` and the exit code is 0 when every check passes; a 
 
 What the stubs cannot show is checked by hand on an OpenCart shop before a release:
 
-- Two presses of "Pay" for one order, the second while the first payment can still be paid, with a MIA POS server that supports repeated requests: MIA POS has one payment for the order, and both presses lead to its checkout page.
+- Two presses of "Pay" for one order, the second while the first payment can still be paid, with a MIA POS server that returns the payment of a repeated request: MIA POS has one payment for the order, and both presses lead to its checkout page.
+- Two tabs of one cart: in OpenCart 3 a tab that goes through the confirm step again gets a new order and its own payment. Pay in one tab and return by its success page: the paid order is completed, and the other order stays unpaid.
 
 ## Data
 
