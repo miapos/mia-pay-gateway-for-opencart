@@ -29,6 +29,9 @@ class ControllerExtensionPaymentMia extends Controller
     const PUBLIC_KEY_RETRY_SECONDS = 60;
     // Code of the errors pay() throws with a text of the module that the buyer may see as it is.
     const BUYER_ERROR = 7710301;
+    // Earlier payments of the order that a return to the success page asks the MIA POS API about: a buyer opens
+    // a few tabs at most, and the buyer waits for every answer.
+    const EARLIER_PAYMENTS_CHECKED = 3;
 
     public function __construct($registry)
     {
@@ -483,12 +486,16 @@ class ControllerExtensionPaymentMia extends Controller
      * number tells nothing. Only an order paid with MIA POS that still waits for payment is changed, and only by
      * what the MIA POS API answers for the payment of that token: paid when the API shows a successful payment of
      * this shop's terminal for this order, its total and MDL; failed or pending by the order's current payment,
-     * on the fail URL only. An API error, an answer without a known status or an answer for another order,
-     * terminal or amount change nothing. A token that does not match, an API error, a payment that is not
-     * successful on the success URL and a successful payment that did not complete the order otherwise than by
-     * not matching it show the neutral "being processed" message: a buyer who has paid does not pay again. The
-     * other answers show the verification error, a successful payment that does not match the order with a line
-     * for the shop whatever the debug setting.
+     * on the fail URL only. On the success URL, when that payment is not successful, the newest
+     * EARLIER_PAYMENTS_CHECKED earlier payments of the order saved with the same token are asked about, newest
+     * first, until an API error: the first successful one completes the order as on a return from it (a buyer
+     * with two tabs open paid the other QR). An API error, an answer without a known status or an answer for
+     * another order, terminal or amount change nothing. A token that does not match, an API error, a payment
+     * that is not successful on the success URL and a successful payment that did not complete the order
+     * otherwise than by not matching it show the neutral "being processed" message: a buyer who has paid does
+     * not pay again; so does an earlier payment that does not match the order. The other answers show the
+     * verification error, a successful payment that does not match the order with a line for the shop whatever
+     * the debug setting.
      */
     private function processRouteUrl($type)
     {
@@ -519,9 +526,13 @@ class ControllerExtensionPaymentMia extends Controller
         // version before 1.0.2 started with a random token matches only its own link. $isCurrentPayment tells
         // whether the payment matched is the current one.
         $payId = null;
+        $sameToken = [];
         foreach ($startedPayments as $payment) {
             if (hash_equals($payment['salt'], $receivedSalt)) {
                 $payId = $payment['paymentId'];
+                // A payment saved again (a repeated request) counts once, at its latest place.
+                unset($sameToken[strtolower($payId)]);
+                $sameToken[strtolower($payId)] = $payId;
             }
         }
         if ($payId === null) {
@@ -533,9 +544,11 @@ class ControllerExtensionPaymentMia extends Controller
         }
         $current = end($startedPayments);
         $isCurrentPayment = strtolower($payId) === strtolower($current['paymentId']);
+        // The order's earlier payments saved with the same token, newest first.
+        $earlierPayIds = array_reverse(array_slice(array_values($sameToken), 0, -1));
 
         try {
-            $this->processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment);
+            $this->processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment, $earlierPayIds);
         } catch (Throwable $e) {
             $this->returnFailed($type, $orderId, $e);
         }
@@ -543,9 +556,9 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * The buyer's return with a token that matches payment $payId of the order, the order's current payment
-     * when $isCurrentPayment: see processRouteUrl().
+     * when $isCurrentPayment, and its earlier payments $earlierPayIds, newest first: see processRouteUrl().
      */
-    private function processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment)
+    private function processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment, $earlierPayIds)
     {
         $orderInfo = $this->model_checkout_order->getOrder($orderId);
         if (!$orderInfo || !$this->isMiaOrder($orderInfo)) {
@@ -580,6 +593,18 @@ class ControllerExtensionPaymentMia extends Controller
         $this->logIfDebug("Payment status response: " . $this->logText($this->paymentSummary($paymentStatus)), 'info');
 
         $status = $this->paymentStatus($paymentStatus);
+        $isEarlierPayment = false;
+        if ($type === 'Success' && ($this->isInProgressStatus($status) || $this->isFailedStatus($status))
+            && $this->paymentIsOfOrder($paymentStatus, $payId, $orderInfo)) {
+            // Back from the success page while the payment is not successful: the buyer may have paid an earlier
+            // payment of the order with the same link, which then completes the order as below.
+            $paid = $this->findPaidEarlierPayment($type, $orderId, $earlierPayIds);
+            if ($paid) {
+                list($payId, $paymentStatus) = $paid;
+                $status = $this->p_success;
+                $isEarlierPayment = true;
+            }
+        }
         if ($status === $this->p_success) {
             $outcome = $this->completeOrderByPayment($orderId, $payId, $paymentStatus, $type);
             if ($outcome === 'paid' || $outcome === 'already_paid') {
@@ -600,11 +625,12 @@ class ControllerExtensionPaymentMia extends Controller
             }
             if ($outcome === 'mismatch') {
                 // A successful payment for another amount, terminal, order or currency: the callback refuses it too,
-                // so the order does not complete by itself. The buyer gets the verification error and the shop, from
-                // the log whatever the debug setting, reconciles the payment by hand.
+                // so the order does not complete by itself. The buyer gets the verification error, or for an earlier
+                // payment the neutral message, the answer to the current payment that is not successful; the shop,
+                // from the log whatever the debug setting, reconciles the payment by hand.
                 $differ = $this->paymentDifferences($paymentStatus, $payId, $orderInfo);
                 $this->logError("{$type} URL: payment $payId of order ID $orderId is successful in MIA POS but does not match the order (differing: " . ($differ ? implode(', ', $differ) : 'unknown') . "), order not changed; the shop must check the payment");
-                $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+                $this->redirectWithError('checkout/checkout', $isEarlierPayment ? 'text_payment_processing' : 'error_payment_verification');
                 return;
             }
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
@@ -625,9 +651,9 @@ class ControllerExtensionPaymentMia extends Controller
             return;
         }
         if ($type === 'Success') {
-            // Back from the success page, but the payment is not successful: another payment of the order may have
-            // paid it, or the payment is not confirmed yet. The order is left to the callback, and the buyer, who
-            // may have paid, gets the neutral message.
+            // Back from the success page, but neither the payment nor an earlier one asked about is successful:
+            // another payment of the order may have paid it, or the payment is not confirmed yet. The order is left
+            // to the callback, and the buyer, who may have paid, gets the neutral message.
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId is $status, order not changed, left to the callback", 'info');
             $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
@@ -646,6 +672,30 @@ class ControllerExtensionPaymentMia extends Controller
         }
         $this->setOrderStatusByPayment($orderId, 'pending', $payId, $paymentStatus, $type);
         $this->response->redirect($this->url->link('checkout/checkout', '', true));
+    }
+
+    /**
+     * The newest of the earlier payments $payIds (newest first) that the MIA POS API shows as successful, of the
+     * first EARLIER_PAYMENTS_CHECKED: [payment id, API answer], or null. An API error ends the search: the API is
+     * likely down, every further call would add to the buyer's wait, and the callback completes the order.
+     *
+     * @return array|null
+     */
+    private function findPaidEarlierPayment($type, $orderId, $payIds)
+    {
+        foreach (array_slice($payIds, 0, self::EARLIER_PAYMENTS_CHECKED) as $payId) {
+            try {
+                $payment = $this->miaSdk->getPaymentStatus($payId);
+            } catch (Exception $e) {
+                $this->logError("{$type} URL: status of earlier payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())));
+                return null;
+            }
+            $this->logIfDebug("Earlier payment status response: " . $this->logText($this->paymentSummary($payment)), 'info');
+            if ($this->paymentStatus($payment) === $this->p_success) {
+                return [$payId, $payment];
+            }
+        }
+        return null;
     }
 
     /**
