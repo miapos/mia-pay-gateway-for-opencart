@@ -168,13 +168,13 @@ function h_return_token($terminal, $orderId, $secret)
 
 /**
  * The token the order keeps for the i-th payment started for order 5: h_token(i), or, for a state with
- * 'one_token' (one token per order, as the module computes it), the order's token for every payment, computed
- * with the secret key 'token_secret' when the state has one (the shop's key when the payments were started),
- * otherwise with H_SECRET.
+ * 'one_token' (one token per order, as the module computes it), the order's token for every payment but those
+ * 'own_token' lists, computed with the secret key 'token_secret' when the state has one (the shop's key when
+ * the payments were started), otherwise with H_SECRET.
  */
 function h_saved_token(array $state, $i)
 {
-    if (empty($state['one_token'])) {
+    if (empty($state['one_token']) || in_array($i, isset($state['own_token']) ? $state['own_token'] : array(), true)) {
         return h_token($i);
     }
     return h_return_token(H_T_VIC, 5, isset($state['token_secret']) ? $state['token_secret'] : H_SECRET);
@@ -740,13 +740,18 @@ function h_unapplied_success_cases()
 }
 
 /**
- * Returns to the success URL whose payment the API shows as not successful, in progress or ended: the order is
- * left to the callback (see h_redirect_cases()).
+ * Returns to the success URL whose payment the API shows as not successful, in progress or ended, and, for
+ * OpenCart, no earlier payment of the order asked about completes it: the order is left to the callback (see
+ * h_redirect_cases()). CS-Cart asks about the current payment only.
  */
-function h_unconfirmed_success_cases()
+function h_unconfirmed_success_cases($plugin)
 {
-    return array('r_api_expired', 'r_api_pending', 'r_api_pending_order_failed_not_reopened', 'r_earlier_payment_expired',
-        'r_earlier_paid_current_pending', 'r_earlier_paid_current_created', 'r_earlier_paid_current_failed');
+    $cases = array('r_api_expired', 'r_api_pending', 'r_api_pending_order_failed_not_reopened', 'r_earlier_payment_expired',
+        'r_earlier_paid_other_amount', 'r_earlier_paid_other_terminal', 'r_earlier_paid_beyond_the_newest_three',
+        'r_earlier_api_error_stops_search', 'r_earlier_with_other_token_not_asked');
+    return $plugin === 'cscart'
+        ? array_merge($cases, array('r_earlier_paid_current_pending', 'r_earlier_paid_current_created', 'r_earlier_paid_current_failed'))
+        : $cases;
 }
 
 /**
@@ -769,15 +774,16 @@ function h_unconfirmed_success_answer($payId, $status, $orderStatus = 'pending')
 function h_all_neutral_answer_cases($plugin)
 {
     $all = array_merge(h_neutral_redirect_cases($plugin), h_exception_answer_cases(), h_unapplied_success_cases(),
-        h_unconfirmed_success_cases(), $plugin === 'opencart' ? h_outage_answer_cases() : array());
+        h_unconfirmed_success_cases($plugin), $plugin === 'opencart' ? h_outage_answer_cases() : array());
     return array_values(array_unique($all));
 }
 
 /**
  * The buyer's return. 'url': success (default) | fail, the URL returned to. 'token': current | earlier | a
- * literal | array. 'one_token': every
- * payment of the order was saved with the order's one token (h_saved_token()); 'token_secret': the secret key
- * that token was computed with, before the shop's key changed to H_SECRET. Expectation:
+ * literal | array. 'one_token': every payment of the order was saved with the order's one token
+ * (h_saved_token()), except the payments whose indexes 'own_token' lists, saved with a token of their own;
+ * 'token_secret': the secret key that token was computed with, before the shop's key changed to H_SECRET.
+ * Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
  * apply to.
@@ -909,16 +915,44 @@ function h_redirect_cases()
     $s['token_secret'] = 'harness-secret-before-change';
     $c['r_secret_changed_saved_token_still_accepted'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
     // Two payments of the order were live and the buyer paid the earlier one, while the current one, which the
-    // one token leads to, is in progress or ended: on the success URL the order is not changed and the buyer gets
-    // the neutral message, the callback of the paid payment completes the order. The fail URL answers by the
-    // current payment as before.
+    // one token leads to, is in progress or ended. On the success URL OpenCart asks about the order's earlier
+    // payments saved with the same token, newest first, and the paid one completes the order, as the earlier
+    // payment's own token did before 1.0.2. CS-Cart keeps the current payment only: the order is not changed,
+    // the buyer gets the neutral message and the callback of the paid payment completes the order. The fail URL
+    // answers by the current payment as before.
     foreach (array('PENDING', 'CREATED', 'FAILED') as $status) {
         $s = $two; $s['one_token'] = true;
         $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, $status, 150.75, H_T_VIC, 5));
-        $c['r_earlier_paid_current_' . strtolower($status)] = array($s, h_unconfirmed_success_answer(H_P_VIC, $status));
+        $c['r_earlier_paid_current_' . strtolower($status)] = array($s, array(
+            'opencart' => array('paid', array(H_P_VIC, H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)),
+            'cscart' => h_unconfirmed_success_answer(H_P_VIC, $status),
+        ));
         $s['url'] = 'fail';
         $c['r_fail_url_earlier_paid_current_' . strtolower($status)] = array($s, $status === 'FAILED' ? $failed : array('pending', array(H_P_VIC), 'checkout', null));
     }
+    // The current payment is pending and none of the earlier payments asked about completes the order: an
+    // earlier payment paid for another amount or terminal (a line for the shop in the log), an earlier payment
+    // the API cannot answer for (the search stops there), a paid payment older than the newest three earlier
+    // ones, or one saved with another token (never asked). The order is not changed, the buyer gets the neutral
+    // message. A payment saved twice is asked about once.
+    $pending = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $leftToCallback = h_unconfirmed_success_answer(H_P_VIC, 'PENDING');
+    foreach (array('amount' => array(1.00, H_T_VIC, 'amount'), 'terminal' => array(150.75, H_T_ATT, 'terminalId')) as $kind => $a) {
+        $s = $two; $s['one_token'] = true; $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', $a[0], $a[1], 5));
+        $c['r_earlier_paid_other_' . $kind] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD), 'checkout', 'text_payment_processing', true,
+            array('log' => 'payment ' . H_P_OLD . ' of order ID 5 is successful in MIA POS but does not match the order (differing: ' . $a[2] . ')'))));
+    }
+    $s = $base; $s['one_token'] = true; $s['payments'] = array(H_P_UNK, H_P_OLD, H_P_VIC); $s['api'] = $pending + array(H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_api_error_stops_search'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD), 'checkout', 'text_payment_processing', true,
+        array('locks' => 0, 'log' => 'status of earlier payment ' . H_P_OLD . ' for order ID 5 could not be checked, order not changed'))));
+    $s = $base; $s['one_token'] = true; $s['payments'] = array(H_P_UNK, H_P_ATT, H_P_NEW, H_P_OLD, H_P_VIC);
+    $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_NEW => h_api(H_P_NEW, 'PENDING', 150.75, H_T_VIC, 5),
+        H_P_ATT => h_api(H_P_ATT, 'CREATED', 150.75, H_T_VIC, 5), H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_paid_beyond_the_newest_three'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD, H_P_NEW, H_P_ATT), 'checkout', 'text_payment_processing', true, array('locks' => 0))));
+    $s['payments'] = array(H_P_UNK, H_P_OLD, H_P_OLD, H_P_OLD, H_P_VIC);
+    $c['r_earlier_saved_twice_asked_once'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('paid', array(H_P_VIC, H_P_OLD, H_P_UNK), 'success', null, false, array('marker' => H_P_UNK))));
+    $s = $two; $s['token'] = 'current'; $s['one_token'] = true; $s['own_token'] = array(0); $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_with_other_token_not_asked'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('locks' => 0))));
     // The buyer returns from the current payment while another payment of the order has just paid
     // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
     // "being processed" page. Extras (index 5) as for callbacks.
