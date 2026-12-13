@@ -1,8 +1,9 @@
 <?php
 // Runs one scenario through the real OpenCart catalog controller with a stubbed OpenCart registry, order
 // model, database and API client: a callback (callback(), php://input carries the body), a buyer's return
-// (r_* cases, success()), a payment start (p_* cases, pay()) or, for case __sign__, the sign strings of
-// h_sign_vectors(). Usage: php opencart_case.php <module tree> <case> <out json>
+// (r_* cases, success()), a payment start (p_* cases, pay()), for case __sign__ the sign strings of
+// h_sign_vectors(), or for case __contract__ what the module makes of the bodies of h_contract_bodies().
+// Usage: php opencart_case.php <module tree> <case> <out json>
 require __DIR__ . '/common.php';
 
 $pluginDir = $argv[1];
@@ -10,6 +11,7 @@ $caseName = $argv[2];
 $outFile = $argv[3];
 
 $isSign = $caseName === '__sign__';
+$isContract = $caseName === '__contract__';
 $isRedirect = strpos($caseName, 'r_') === 0;
 $isPay = strpos($caseName, 'p_') === 0;
 $query = array();
@@ -17,7 +19,7 @@ if ($isPay) {
     $pc = h_pay_cases();
     $state = $pc[$caseName][0];
     $body = '';
-} elseif ($isSign) {
+} elseif ($isSign || $isContract) {
     $state = array('status' => 'pending', 'payments' => array(), 'api' => array(), 'fail_update' => false);
     $body = '';
 } elseif ($isRedirect) {
@@ -99,6 +101,12 @@ $GLOBALS['H'] = array(
     'note_lock_busy' => !empty($state['note_lock_busy']),
     'create' => isset($state['create']) ? $state['create'] : 'throw',
 );
+if ($isContract) {
+    // The guide's test key, as if fetched from MIA POS a moment ago: signatures are checked with it, and one that
+    // does not match does not make the module fetch the key again.
+    $vector = h_doc_vector();
+    $GLOBALS['H']['cache'][$cacheKey] = array('key' => $vector['public_key'], 'fetched_at' => time());
+}
 if (isset($state['key_failed_ago'])) {
     $GLOBALS['H']['cache'][$failedKey] = time() - $state['key_failed_ago'];
 }
@@ -443,7 +451,7 @@ function h_marker_first($history)
 
 function h_finish()
 {
-    if ($GLOBALS['isSign']) {
+    if ($GLOBALS['isSign'] || $GLOBALS['isContract']) {
         return;
     }
     $body = ob_get_contents();
@@ -538,6 +546,35 @@ if ($isSign) {
     $out = array();
     foreach (h_sign_vectors() as $name => $result) {
         $out[$name] = $method->invoke($controller, $result, 5);
+    }
+    file_put_contents($outFile, json_encode($out));
+    exit(0);
+}
+if ($isContract) {
+    // For each body, read as callback() reads it up to the signature check (the terminal check left out: the
+    // guide's terminal is not this shop's): the string the module verifies (null when it refuses the result
+    // first) and whether the signature verifies.
+    $form = new ReflectionMethod('ControllerExtensionPaymentMia', 'formSignStringByResult');
+    $form->setAccessible(true);
+    $verify = new ReflectionMethod('ControllerExtensionPaymentMia', 'verifySignature');
+    $verify->setAccessible(true);
+    $sdk = MiaPosSdk::getInstance('https://ecomm.invalid', 'm1', 's1');
+    $out = array();
+    foreach (h_contract_bodies() as $name => $raw) {
+        $data = json_decode($raw, true);
+        $string = null;
+        $verified = false;
+        if (is_array($data) && isset($data['result'], $data['signature'], $data['result']['orderId'], $data['result']['status'], $data['result']['paymentId'])
+            && is_array($data['result']) && is_string($data['signature'])
+        ) {
+            try {
+                $string = $form->invoke($controller, $data['result']);
+                $verified = $verify->invoke($controller, $sdk, $string, $data['signature']);
+            } catch (InvalidArgumentException $e) {
+                $string = null;
+            }
+        }
+        $out[$name] = array('string' => $string, 'verified' => $verified, 'key_calls' => $GLOBALS['H']['key_calls']);
     }
     file_put_contents($outFile, json_encode($out));
     exit(0);

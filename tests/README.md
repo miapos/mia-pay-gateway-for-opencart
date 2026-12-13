@@ -4,6 +4,7 @@ Tests of the OpenCart module. They are not part of the module: they are not in `
 
 - `run_plugin.php` runs every callback, buyer's return and payment start scenario of `common.php` through the catalog controller `upload/catalog/controller/extension/payment/mia.php`, each in its own PHP process, with stubbed OpenCart registry, order model and database (`opencart_case.php`) and a stubbed MIA POS API client (`stubs/`), and compares the outcome with the expected one.
 - `sign_test.php` checks that the string the module verifies the signature over is the string MIA POS signs.
+- `contract_test.php` checks the module against the test data of the MIA POS signature guide (`docs/en/signature-verification.md` of `mia-pay-ecomm-integration`, version 2, section 9), copied into `h_doc_vector()` of `common.php`: for the published callback the module verifies exactly the published string and the signature is valid with the published test key; with any one character of the result changed, the callback is refused: a changed value reaches the signature check with another sign string and the signature is not accepted, a changed field name or JSON character is refused before a sign string is built. The key is a test key made for that guide only.
 - `net_test.php` runs the bundled HTTP clients (`upload/system/library/mia/sdk`) against a local fake API (`fake_server.php` on 127.0.0.1:8099): the payment id is encoded in the URL, and a request to a server that does not answer ends after about 10 seconds. This part takes about 20 seconds.
 
 ## Running

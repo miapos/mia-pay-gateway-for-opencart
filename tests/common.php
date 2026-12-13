@@ -1076,6 +1076,47 @@ function h_sign_vectors()
     return $v;
 }
 
+/**
+ * The test data of the MIA POS signature guide (mia-pay-ecomm-integration, docs/en/signature-verification.md,
+ * version 2 of 30.11.2026, section 9): a public key made only for that guide (TEST ONLY, used nowhere else), a
+ * callback body exactly as sent and the string MIA POS signed for it. Copied from the guide, not computed here:
+ * a module that builds the string differently from MIA POS fails contract_test.php.
+ */
+function h_doc_vector()
+{
+    return array(
+        'public_key' => 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAg4KwfZRagKequQRYafbzOyzlvdcjJyWdMl/f2wHmC41UJ9hqBoIP61mPViaAaToZsbG1EUlL1Ro9EtvarBVRFm48jf6+uW2+2bu2eH37l+awbUydiS0s4/rTT88Blk5mSMm0Eyv+0Eni/IIhhPJMW9T7fATzlg51RixqxA14hUz3RXhJC25eKvBgjQL/rJlMOMGQm5CyaZA94ymk8K84qz10Y2lA7IPszSk9BWzyBCa9WVvuTa9Cq/bKgLRStOh7r4DglSj+cHF/jOQKcG8IWE9E2CDVupOE0TdesfYn7fU6XsTotirSUYAe5KWcnejTpgx2dtNKI/FiB7Uf22ioIQIDAQAB',
+        'body' => '{"result":{"terminalId":"YOUR_TERMINAL_ID","orderId":"ORD-1001","paymentId":"5f0c2b9e-3c1d-4d3e-9a51-0b6f7c2d8e10","status":"SUCCESS","amount":50.00,"currency":"MDL","paymentType":"qr","paymentDate":"2026-10-25T09:00:00","swiftMessageId":"FT26298XYZ01","swiftPayerBank":"AGRNMD2X"},"signature":"P/TaAy92eWHyqrSTLIdNEhQfXn2zi4+nFjrFz4FXPkHulG5hHazNl6CMi03Qm4bNlq3riw8xTRM5O7MuZHgh8OSkiemu6hEVNrDn2SpXNbENJtNqTd3lYUkxygUFNNXnggb4uSURQXtjB79NfD5rusLOxiN5MUTpir5JRNPiPl5ZfK5BawYjiJx8KLj90Lym3LSuh9O4IGZomhmK/j9sPuJEvnnXxnzbs6lH+MoB9HCsZGvG1ae01RDeKCz7wImQyveqr14svanEGXIFqMzgMdMbCAjrPzlSMsB5Ulx1nJZpmBuz3Q+XsX3zqMo6v2HduYjV/tpTJ8ruUhEJmiM4Jg=="}',
+        'string' => '50.00;MDL;ORD-1001;2026-10-25T09:00:00;5f0c2b9e-3c1d-4d3e-9a51-0b6f7c2d8e10;qr;SUCCESS;FT26298XYZ01;AGRNMD2X;YOUR_TERMINAL_ID',
+    );
+}
+
+/**
+ * The guide's callback body, then the same body with one character of its result object changed, for each
+ * character of it: [name => raw body]. A digit becomes the next digit, a letter the same letter in the other
+ * case, any other character an 'x'.
+ */
+function h_contract_bodies()
+{
+    $vector = h_doc_vector();
+    $body = $vector['body'];
+    $start = strpos($body, '{', 1);
+    $end = strpos($body, '},"signature"') + 1;
+    $bodies = array('published' => $body);
+    for ($i = $start; $i < $end; $i++) {
+        $char = $body[$i];
+        if (ctype_digit($char)) {
+            $other = (string)(((int)$char + 1) % 10);
+        } elseif (ctype_alpha($char)) {
+            $other = ctype_upper($char) ? strtolower($char) : strtoupper($char);
+        } else {
+            $other = 'x';
+        }
+        $bodies["char $i $char>$other"] = substr_replace($body, $other, $i, 1);
+    }
+    return $bodies;
+}
+
 /** Callback cases refused before the signature is verified: all answer 400 with the same body. */
 function h_presignature_cases()
 {

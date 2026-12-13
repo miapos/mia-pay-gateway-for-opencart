@@ -1,7 +1,8 @@
 #!/bin/sh
-# Runs the module's tests: the callback, buyer's return and payment start scenarios, the sign string check
-# and the HTTP client checks against a local fake API (127.0.0.1:8099). Test RSA keys are generated for the
-# run and removed after it. Usage: sh tests/run.sh [module tree, default: this checkout]
+# Runs the module's tests: the callback, buyer's return and payment start scenarios, the sign string check,
+# the check against the test data of the MIA POS signature guide and the HTTP client checks against a local
+# fake API (127.0.0.1:8099). Test RSA keys are generated for the run and removed after it.
+# Usage: sh tests/run.sh [module tree, default: this checkout]
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tree=${1:-$(dirname "$here")}
@@ -30,6 +31,7 @@ php "$here/genkey.php" "$keys" && php "$here/genkey.php" "$keys" other_ || exit 
 rc=0
 php "$here/run_plugin.php" "$plugin" "$tree" || rc=1
 php "$here/sign_test.php" "$plugin" "$tree" || rc=1
+php "$here/contract_test.php" "$plugin" "$tree" || rc=1
 php -S 127.0.0.1:8099 "$here/fake_server.php" >/dev/null 2>&1 &
 srv=$!
 # Waits for the fake API to accept connections, at most 5 seconds.
