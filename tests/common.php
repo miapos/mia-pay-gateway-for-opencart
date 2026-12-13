@@ -218,6 +218,26 @@ function h_cases()
     $c['forgery_semicolon_resplit'] = array($base, $f, $g, array(400, 'pending', array()));
     list($g, $f) = h_forgery('extra');
     $c['forgery_extra_fields'] = array($base, $f, $g, array(400, 'pending', array()));
+    // forgery_semicolon_resplit is refused before the ';' check is reached (the forged result has no terminalId).
+    // These cases differ from a genuine callback only by one ';' in one value, and are signed over the values
+    // joined with ';' as they come: without the ';' check the signature verifies, and the callback pays the order,
+    // asks the API or gets another answer than the other refusals before the signature. The terminal case runs in
+    // a shop whose terminal is the changed value, so it is not refused as a foreign terminal. The amount case is
+    // also refused by the number check. The control case is the same genuine callback with the optional SWIFT fields.
+    $swift = $vic + array('swiftMessageId' => 'MSG-0001', 'swiftPayerBank' => 'MICBMD2X');
+    $c['genuine_success_with_swift'] = array($base, $swift, null, array(200, 'paid', array(H_P_VIC)));
+    foreach (h_semicolon_cases($swift) as $name => $result) {
+        $s = $base;
+        if ($result['terminalId'] !== H_T_VIC) {
+            $s['terminal'] = $result['terminalId'];
+            $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, $result['terminalId'], 5));
+        }
+        $c[$name] = array($s, $result, null, array(400, 'pending', array()));
+    }
+    // Control of the terminal case: a shop whose terminal is the same value with '-' instead of ';' pays the callback.
+    $t = str_replace(';', '-', $c['semicolon_in_terminalId'][1]['terminalId']);
+    $s = $base; $s['terminal'] = $t; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, $t, 5));
+    $c['genuine_success_shop_terminal_with_dash'] = array($s, array('terminalId' => $t) + $swift, null, array(200, 'paid', array(H_P_VIC)));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['api_not_finished_yet'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
     $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
@@ -1117,17 +1137,34 @@ function h_contract_bodies()
     return $bodies;
 }
 
+/**
+ * For each field of a genuine result: the result with one character in the middle of that field's value
+ * replaced with ';' (a one-character value gets ';' appended). [case name => result]
+ */
+function h_semicolon_cases(array $genuine)
+{
+    $cases = array();
+    foreach ($genuine as $field => $value) {
+        $text = (string)$value;
+        $result = $genuine;
+        $result[$field] = strlen($text) > 1 ? substr_replace($text, ';', intdiv(strlen($text), 2), 1) : $text . ';';
+        $cases['semicolon_in_' . $field] = $result;
+    }
+    return $cases;
+}
+
 /** Callback cases refused before the signature is verified: all answer 400 with the same body. */
 function h_presignature_cases()
 {
-    return array(
+    $swift = h_result(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5) + array('swiftMessageId' => 'MSG-0001', 'swiftPayerBank' => 'MICBMD2X');
+    return array_merge(array_keys(h_semicolon_cases($swift)), array(
         'other_merchant_genuine_callback', 'forgery_semicolon_resplit', 'forgery_extra_fields', 'other_merchant_expired',
         'bad_signature', 'unknown_order_foreign_terminal', 'unknown_order_own_terminal_bad_signature', 'signature_not_a_string',
         'log_of_long_body_with_control_chars', 'missing_currency_signed', 'empty_currency_signed', 'null_amount_signed',
         'key_young_not_refetched', 'bad_signature_refetches_once', 'bad_signature_young_key_no_fetch',
         'unverified_value_not_logged', 'unsigned_field_name_not_logged', 'invalid_json_refused', 'bad_structure_refused',
         'signature_with_junk_character',
-    );
+    ));
 }
 
 /**

@@ -85,6 +85,8 @@ $GLOBALS['H'] = array(
     'key_down' => !empty($state['key_down']),
     'lock' => isset($state['lock']) ? $state['lock'] : 'ok',
     'mia_order' => !isset($state['mia_order']) || $state['mia_order'],
+    // The terminal of the module's settings.
+    'terminal' => isset($state['terminal']) ? $state['terminal'] : H_T_VIC,
     'api_calls' => array(),
     'status_changes' => array(),
     'notes' => array(),
@@ -188,7 +190,7 @@ class H_Config
     {
         $this->v = array(
             'payment_mia_base_url' => 'https://ecomm.invalid', 'payment_mia_merchant_id' => 'm1',
-            'payment_mia_secret_key' => $GLOBALS['H']['sdk_missing'] ? '' : 's1', 'payment_mia_terminal_id' => H_T_VIC,
+            'payment_mia_secret_key' => $GLOBALS['H']['sdk_missing'] ? '' : 's1', 'payment_mia_terminal_id' => $GLOBALS['H']['terminal'],
             'payment_mia_order_pending_status_id' => '1', 'payment_mia_order_success_status_id' => '2',
             'payment_mia_order_fail_status_id' => '10', 'payment_mia_debug' => $GLOBALS['H']['debug'] ? '1' : '0',
             // The shop's processing and complete statuses (OpenCart keeps them as lists of ids).
