@@ -123,10 +123,9 @@ function h_api($payId, $status, $amount, $terminal, $orderId)
     return $r;
 }
 
-/** The forged pair: G is the attacker's genuine (signed) result, F the forged body for the victim's order. */
+/** Two bodies for the refusal cases below. */
 function h_forgery($kind)
 {
-    // The attacker creates its own payment (own terminal, 1 MDL) with a crafted free-text orderId.
     $crafted = '5;2026-11-30T09:00:00;' . H_P_VIC . ';qr;SUCCESS';
     $g = h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, $crafted);
     $f = array(
@@ -244,10 +243,10 @@ function h_cases()
     $c['forgery_semicolon_resplit'] = array($base, $f, $g, array(400, 'pending', array()));
     list($g, $f) = h_forgery('extra');
     $c['forgery_extra_fields'] = array($base, $f, $g, array(400, 'pending', array()));
-    // forgery_semicolon_resplit is refused before the ';' check is reached (the forged result has no terminalId).
-    // These cases differ from a genuine callback only by one ';' in one value, and are signed over the values
-    // joined with ';' as they come: without the ';' check the signature verifies, and the callback pays the order,
-    // asks the API or gets another answer than the other refusals before the signature. The terminal case runs in
+    // forgery_semicolon_resplit is refused before the ';' check is reached (F has no terminalId).
+    // These cases differ from a genuine callback only by one ';' in one value and are signed over the values
+    // joined with ';' as they come; each must be refused with 400, the order pending and no API call, with the
+    // same answer as the other refusals before the signature. The terminal case runs in
     // a shop whose terminal is the changed value, so it is not refused as a foreign terminal. The amount case is
     // also refused by the number check. The control case is the same genuine callback with the optional SWIFT fields.
     $swift = $vic + array('swiftMessageId' => 'MSG-0001', 'swiftPayerBank' => 'MICBMD2X');
@@ -665,7 +664,7 @@ function h_cases()
     ));
     $s = $base; $s['method'] = 'same_settings';
     $c['order_method_with_same_api_settings'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC)));
-    // A value of a signed callback with a line break cannot start a forged log entry.
+    // A line break in a value of a signed callback stays inside one log entry.
     $s = $base; $s['payments'] = array(); $s['debug'] = false;
     $c['signed_refusal_payment_id_with_line_break'] = array($s, h_result(H_P_VIC . "\nHARNESS_FAKE_ENTRY", 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
         400, 'pending', array(), 'received but not applied (order has no MIA POS payment)', null, true, array('log_line_break_mark' => 'HARNESS_FAKE_ENTRY')));
@@ -697,7 +696,7 @@ function h_cases()
     return $c;
 }
 
-/** Return cases that must look the same to the buyer: nothing tells whether the order exists. */
+/** Return cases that must look the same to the buyer. */
 function h_neutral_redirect_cases($plugin)
 {
     // A token that cannot be read gets the same answer. CS-Cart keeps the token of the latest payment only: the
@@ -795,7 +794,7 @@ function h_redirect_cases()
     $c = array();
     $c['r_genuine_success'] = array($base, array('paid', array(H_P_VIC), 'success', null));
     // A token that does not match: one neutral answer, "your payment is being processed" (CS-Cart also for the
-    // token of an earlier payment of the order), the same whether the order exists or not. Not "invalid
+    // token of an earlier payment of the order), also for an order that does not exist. Not "invalid
     // session, try again": a buyer who has paid would start a second payment.
     $neutral = array('pending', array(), 'checkout', 'text_payment_processing');
     $s = $base; $s['token'] = '';
@@ -806,7 +805,7 @@ function h_redirect_cases()
     $c['r_token_not_a_string'] = array($s, $neutral);
     $s = $base; $s['order'] = 999;
     $c['r_unknown_order_same_answer'] = array($s, $neutral);
-    // With debug off, a return with a token that does not match reaches no log (anybody can send one).
+    // With debug off, a return with a token that does not match reaches no log.
     $s = $base; $s['token'] = 'mia_656e0f1a2b3c4.12345678'; $s['debug'] = false;
     $c['r_wrong_token_debug_off_not_logged'] = array($s, array('pending', array(), 'checkout', 'text_payment_processing', null, array('no_log' => 'token')));
     $s = $base; $s['mia_order'] = false;

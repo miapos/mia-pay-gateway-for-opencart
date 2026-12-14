@@ -21,8 +21,8 @@ class ControllerExtensionPaymentMia extends Controller
     // Seconds a cached MIA POS public key is used before it is fetched again (the shop's cache may drop it
     // sooner). The key is not secret.
     const PUBLIC_KEY_TTL = 86400;
-    // A cached key younger than this is not fetched again when a signature does not match it, so forged
-    // callbacks cannot make the shop call the API on every request.
+    // A cached key younger than this is not fetched again when a signature does not match it, so callbacks
+    // with a signature that does not match do not make the shop call the API on every request.
     const PUBLIC_KEY_MIN_AGE = 300;
     // Seconds after a failed key fetch before the key is fetched again, so a flood of callbacks while the key
     // is not cached does not turn into a flood of API calls.
@@ -317,9 +317,7 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
 
-            // MIA POS signs the callbacks of every merchant of the bank with one key, and order numbers are
-            // easy to guess: the payment must be of this shop's terminal. This is checked before the order is
-            // looked up, so the answer tells nothing about which orders exist.
+            // The payment must be of this shop's terminal. This is checked before the order is looked up.
             $terminalId = (string)$this->config->get('payment_mia_terminal_id');
             if (!isset($result['terminalId']) || !is_string($result['terminalId']) || $result['terminalId'] !== $terminalId) {
                 $this->refuseCallback("the payment is not from this shop's terminal");
@@ -438,8 +436,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * Refuses a callback before its signature is verified. Every such refusal gets the same answer, so a
-     * caller cannot tell which terminal codes belong to the shop; the reason goes to the log only.
+     * Refuses a callback before its signature is verified. Every such refusal gets the same answer; the
+     * reason goes to the log only.
      */
     private function refuseCallback($reason, $alwaysLog = false)
     {
@@ -482,8 +480,8 @@ class ControllerExtensionPaymentMia extends Controller
      * (returnToken()), saved with each payment started for the order: the links of the order's earlier payments
      * carry it too, and the return checks the latest payment saved with it, the order's current one unless the
      * terminal or the secret key changed since. A buyer who paid an earlier QR gets the order completed by that
-     * payment's callback. The token is checked before anything about the order is read, so a guessed order
-     * number tells nothing. Only an order paid with MIA POS that still waits for payment is changed, and only by
+     * payment's callback. The token is checked before anything about the order is read.
+     * Only an order paid with MIA POS that still waits for payment is changed, and only by
      * what the MIA POS API answers for the payment of that token: paid when the API shows a successful payment of
      * this shop's terminal for this order, its total and MDL; failed or pending by the order's current payment,
      * on the fail URL only. On the success URL, when that payment is not successful, the newest
@@ -537,7 +535,7 @@ class ControllerExtensionPaymentMia extends Controller
         }
         if ($payId === null) {
             $this->logIfDebug("{$type} URL: missing or wrong token for order ID $orderId", 'error');
-            // The same answer whether the order exists or not. Not "invalid session, try again": a buyer who paid
+            // One answer for every token that does not match. Not "invalid session, try again": a buyer who paid
             // and returns with a link the order no longer matches would start a second payment.
             $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
@@ -1368,8 +1366,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * A text with the return token of an order replaced by "[token]": an API error can echo the success and
-     * fail URLs, which carry it, and anybody who reads the log could then return as the buyer.
+     * A text with the return token of an order replaced by "[token]" before it is logged: an API error can
+     * echo the success and fail URLs, which carry the token.
      */
     private function hideToken($text, $token)
     {
@@ -1379,9 +1377,7 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * Builds the string MIA POS signs: the values of the result fields sorted by name, joined with ';'.
      * Field names and the separator are not signed, so only the fields MIA POS signs are accepted and no
-     * value may contain ';'; otherwise a re-split body could carry the signature of another result. The
-     * fields every result carries must be present and not empty, so values cannot be moved between optional
-     * fields.
+     * value may contain ';'. The fields every result carries must be present and not empty.
      *
      * @throws InvalidArgumentException For a field MIA POS does not sign, a value that cannot be signed or a
      *                                  missing required field.
@@ -1433,7 +1429,7 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * Logs an error even with debug off. The message can hold values from a callback (a payment id, for one):
-     * control characters are replaced, so a value cannot start a forged log entry. The SQL statement of a
+     * control characters are replaced, so each entry stays on one line. The SQL statement of a
      * database error is left out (cutStatement()).
      */
     private function logError($message)

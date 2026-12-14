@@ -79,14 +79,14 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 
 - An order is marked paid only after the MIA POS API confirms the payment: this shop's terminal, the order, its total and MDL. Callbacks with a field MIA POS does not sign, a value with `;` or a missing required field are refused.
 - The buyer's return to the success or fail page carries a random token and changes the order only by the API answer.
-- A return link whose token matches no payment of the order (a wrong, missing or unreadable token) shows the neutral "Your payment is being processed" message instead of "Invalid session... Please try again", the same answer whether the order exists or not, so that a buyer who has paid does not pay again. The callback updates the order.
+- A return link whose token matches no payment of the order (a wrong, missing or unreadable token) shows the neutral "Your payment is being processed" message instead of "Invalid session... Please try again", so that a buyer who has paid does not pay again. The callback updates the order.
 - A confirmed payment that cannot be applied (the order is closed, or the amount differs) gets a note for the staff in the order history; the order status is not changed.
 - Order history entries sent to the customer no longer contain MIA POS payment data; the details stay in notes for the staff.
 - API requests time out after 10 seconds, and the MIA POS public key is cached.
 - If the buyer started the payment twice and paid the earlier QR, that payment pays the order while the order still waits for payment.
 - A confirmed payment for an order that another payment already paid is a possible double payment: the order is not changed, the staff get a note "received but not applied (... possible double payment) - check manually" and the log gets an error.
 - When the buyer returns while a callback is updating the same order, the buyer sees a neutral "Your payment is being processed" message instead of an error.
-- Every callback refused before the signature check gets the same answer, so a caller cannot learn which orders and terminals are this shop's.
+- Every callback refused before the signature check gets the same answer.
 - Starting a new payment locks the order and re-reads it: an order paid or closed meanwhile keeps its status, and no new payment is started.
 - Refusals of callbacks with a valid signature (unknown order, no MIA POS payment, another payment method) and payments that cannot be applied are always logged as errors, also with debug logging off.
 - The buyer sees a fixed error text when a payment cannot be started; the API error details go to the log only.
