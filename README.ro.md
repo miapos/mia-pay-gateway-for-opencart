@@ -2,7 +2,7 @@
 
 Acceptați plăți în magazinul dvs. OpenCart prin sistemul de plăți MIA POS.
 
-Versiunea 1.0.2
+Versiunea 1.0.3
 
 ## Descriere
 
@@ -21,6 +21,7 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 
 - Înregistrare pe platforma MIA POS
 - OpenCart versiunea 3.x
+- În magazin trebuie configurată moneda MDL (codul `MDL`, cu cursul față de moneda implicită a magazinului); cumpărătorul plasează comanda în MDL
 - PHP 7.2 sau o versiune mai nouă
 - Certificat SSL instalat
 - Extensiile PHP: _curl_, _json_ și _openssl_ trebuie să fie activate
@@ -69,6 +70,11 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 4. Verificați procesarea notificărilor de tip callback.
 
 ## Istoricul versiunilor
+
+### 1.0.3
+
+- Suma plății MIA POS este acum în MDL la cursul salvat în comandă: când moneda implicită a magazinului nu este MDL, totalul comenzii se convertește cu cursul MDL păstrat în comandă, iar aceeași sumă se verifică la confirmarea plății.
+- O comandă fără curs MDL (lipsă, zero sau invalid) nu se plătește cu această metodă: plata nu se creează, iar cumpărătorul vede mesajul că moneda nu este acceptată.
 
 ### 1.0.2
 
