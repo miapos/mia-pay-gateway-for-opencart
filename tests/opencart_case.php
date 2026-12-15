@@ -1,8 +1,8 @@
 <?php
 // Runs one scenario through the real OpenCart catalog controller with a stubbed OpenCart registry, order
 // model, database and API client: a callback (callback(), php://input carries the body), a buyer's return
-// (r_* cases, success()), a payment start (p_* cases, pay()), for case __sign__ the sign strings of
-// h_sign_vectors(), or for case __contract__ what the module makes of the bodies of h_contract_bodies().
+// (r_* cases, success() or fail()), a payment start (p_* cases, pay()), for case __sign__ the sign strings
+// of h_sign_vectors(), or for case __contract__ what the module makes of the bodies of h_contract_bodies().
 // Usage: php opencart_case.php <module tree> <case> <out json>
 require __DIR__ . '/common.php';
 
@@ -42,7 +42,7 @@ $STATUS = array('pending' => 1, 'paid' => 2, 'failed' => 10, 'cancelled' => 7, '
 $history = array();
 $hid = 0;
 foreach ($state['payments'] as $i => $p) {
-    $history[] = array('id' => ++$hid, 'comment' => sprintf('mia_payment_id: %s, redirect_salt: %s', $p, h_token($i)), 'status' => 1, 'notify' => false, 'preset' => true);
+    $history[] = array('id' => ++$hid, 'comment' => sprintf('mia_payment_id: %s, redirect_salt: %s', $p, h_saved_token($state, $i)), 'status' => 1, 'notify' => false, 'preset' => true);
 }
 if (isset($state['junk_history'])) {
     $history[] = array('id' => ++$hid, 'comment' => $state['junk_history'], 'status' => 1, 'notify' => false, 'preset' => true);
@@ -102,6 +102,18 @@ $GLOBALS['H'] = array(
     'concurrent_payer' => isset($state['concurrent_payer']) ? $state['concurrent_payer'] : null,
     'note_lock_busy' => !empty($state['note_lock_busy']),
     'create' => isset($state['create']) ? $state['create'] : 'throw',
+    // The order's total (in the shop's default currency) and the exchange rate saved with the order.
+    'order_total' => isset($state['order_total']) ? $state['order_total'] : '150.7500',
+    'currency_value' => isset($state['currency_value']) ? $state['currency_value'] : '1.00000000',
+    // The currency of the order (MDL unless the scenario says otherwise) and whether MDL is in the shop's currency table.
+    'order_currency' => isset($state['order_currency']) ? $state['order_currency'] : 'MDL',
+    'no_mdl_in_table' => !empty($state['no_mdl_in_table']),
+    // The shop's order: 5, or the order of a payment start scenario with 'order'.
+    'order' => $isPay && isset($state['order']) ? (int)$state['order'] : 5,
+    // The shop's secret key.
+    'secret' => isset($state['secret']) ? $state['secret'] : H_SECRET,
+    // The createPayment requests (the API client stub).
+    'create_payloads' => array(),
 );
 if ($isContract) {
     // The guide's test key, as if fetched from MIA POS a moment ago: signatures are checked with it, and one that
@@ -190,7 +202,7 @@ class H_Config
     {
         $this->v = array(
             'payment_mia_base_url' => 'https://ecomm.invalid', 'payment_mia_merchant_id' => 'm1',
-            'payment_mia_secret_key' => $GLOBALS['H']['sdk_missing'] ? '' : 's1', 'payment_mia_terminal_id' => $GLOBALS['H']['terminal'],
+            'payment_mia_secret_key' => $GLOBALS['H']['sdk_missing'] ? '' : $GLOBALS['H']['secret'], 'payment_mia_terminal_id' => $GLOBALS['H']['terminal'],
             'payment_mia_order_pending_status_id' => '1', 'payment_mia_order_success_status_id' => '2',
             'payment_mia_order_fail_status_id' => '10', 'payment_mia_debug' => $GLOBALS['H']['debug'] ? '1' : '0',
             // The shop's processing and complete statuses (OpenCart keeps them as lists of ids).
@@ -231,10 +243,11 @@ class H_OrderModel
     public function getOrder($id)
     {
         h_outage();
-        if ((int)$id !== 5) {
+        if ((int)$id !== $GLOBALS['H']['order']) {
             return false;
         }
-        return array('order_id' => '5', 'order_status_id' => (string)$GLOBALS['H']['status'], 'total' => '150.7500', 'currency_code' => 'MDL',
+        return array('order_id' => (string)$GLOBALS['H']['order'], 'order_status_id' => (string)$GLOBALS['H']['status'], 'total' => $GLOBALS['H']['order_total'], 'currency_code' => $GLOBALS['H']['order_currency'],
+            'currency_value' => $GLOBALS['H']['currency_value'],
             'payment_code' => $GLOBALS['H']['mia_order'] ? 'mia' : 'cod', 'payment_firstname' => 'A', 'payment_lastname' => 'B',
             'telephone' => '+37369000000', 'email' => 'a@example.invalid');
     }
@@ -291,6 +304,42 @@ class H_OrderModel
             $H['mail_error'] = null;
             throw new Exception($text);
         }
+    }
+}
+
+/**
+ * As OpenCart's Cart\Currency::format() with $format false: the number times the rate, rounded to the currency's
+ * decimal places; an empty rate is replaced by the current one from the currency table (here 17, not 1, so that
+ * a module that passes an empty rate shows); a currency that is not in the table is converted with the given rate
+ * to two decimal places. has() is as OpenCart's: whether the currency is in the table; a scenario with
+ * 'no_mdl_in_table' has a table without MDL.
+ */
+class H_Currency
+{
+    private $table = array('MDL' => array('value' => 17.0, 'decimal_place' => 2));
+
+    public function __construct()
+    {
+        if ($GLOBALS['H']['no_mdl_in_table']) {
+            unset($this->table['MDL']);
+        }
+    }
+
+    public function has($currency)
+    {
+        return isset($this->table[$currency]);
+    }
+
+    public function format($number, $currency, $value = '', $format = true)
+    {
+        if (!isset($this->table[$currency])) {
+            // As OpenCart: a currency that is not in the table has two decimal places, and only a given rate converts.
+            return $value ? round((float)$number * $value, 2) : $number;
+        }
+        if (!$value) {
+            $value = $this->table[$currency]['value'];
+        }
+        return round((float)$number * $value, (int)$this->table[$currency]['decimal_place']);
     }
 }
 
@@ -464,9 +513,14 @@ function h_finish()
     $staff = array();
     $customer = array();
     $added = 0;
+    // The return tokens of the payments the request saved.
+    $savedTokens = array();
     foreach ($H['history'] as $h) {
         if (!empty($h['added'])) {
             $added++;
+            if (preg_match('/^mia_payment_id: \S+, redirect_salt: (\S+)$/', $h['comment'], $m)) {
+                $savedTokens[] = $m[1];
+            }
         }
         if (!empty($h['preset'])) {
             continue;
@@ -508,6 +562,8 @@ function h_finish()
         'new_rows' => $added,
         'cart_users' => array(),
         'start_token' => isset($H['start_token']) ? $H['start_token'] : '',
+        'create_payloads' => $H['create_payloads'],
+        'saved_tokens' => $savedTokens,
         'rebuilds' => 0,
         'recorded' => strpos(json_encode($H['history']), 'mia_payment_id: ' . H_P_NEW) !== false,
         'notify' => array(),
@@ -527,6 +583,7 @@ $registry->set('language', new H_Language());
 $registry->set('db', new H_DB());
 $registry->set('response', new H_Response());
 $registry->set('url', new H_Url());
+$registry->set('currency', new H_Currency());
 $registry->set('session', new H_Session());
 $registry->set('cache', new H_Cache());
 $request = new H_Request();
@@ -582,10 +639,10 @@ if ($isContract) {
     exit(0);
 }
 if ($isPay) {
-    $registry->get('session')->data['order_id'] = 5;
+    $registry->get('session')->data['order_id'] = $GLOBALS['H']['order'];
     $controller->pay();
 } elseif ($isRedirect) {
-    $controller->success();
+    $controller->{$state['url']}();
 } else {
     $controller->callback();
 }

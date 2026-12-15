@@ -2,7 +2,7 @@
 
 Acceptați plăți în magazinul dvs. OpenCart prin sistemul de plăți MIA POS.
 
-Versiunea 1.0.1
+Versiunea 1.0.3
 
 ## Descriere
 
@@ -21,6 +21,7 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 
 - Înregistrare pe platforma MIA POS
 - OpenCart versiunea 3.x
+- În magazin trebuie configurată moneda MDL (codul `MDL`, cu cursul față de moneda implicită a magazinului); cumpărătorul plasează comanda în MDL
 - PHP 7.2 sau o versiune mai nouă
 - Certificat SSL instalat
 - Extensiile PHP: _curl_, _json_ și _openssl_ trebuie să fie activate
@@ -41,6 +42,8 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 1. În **Extensii > Instalator**, încărcați noul **mia-pay-gateway.ocmod.zip**. El înlocuiește fișierele modulului și păstrează setările.
 2. Nu dezinstalați și nu reinstalați metoda de plată în **Extensii > Extensii**: dezinstalarea îi șterge setările, iar comenzile care așteaptă o plată MIA POS nu pot fi finalizate până nu le introduceți din nou.
 3. Comenzile achitate prin MIA POS înainte de actualizare au plata în istoricul comenzii, iar modulul o citește în continuare de acolo.
+4. O plată începută pe versiunea 1.0.2 într-un magazin a cărui monedă implicită nu este MDL nu se potrivește ca sumă după actualizarea la 1.0.3, iar comanda nu este marcată ca achitată; comanda primește o notă pentru personal. Verificați manual astfel de comenzi și, la nevoie, cereți cumpărătorului să plătească din nou. Este mai bine să actualizați când nu există plăți MIA POS începute, dar neachitate.
+5. Când moneda implicită este MDL, suma nu se schimbă dacă moneda MDL are două zecimale în magazin (suma se rotunjește după numărul de zecimale al monedei MDL din magazin).
 
 ## Configurare
 
@@ -70,18 +73,30 @@ Pentru testare, trebuie să utilizați mediul de testare al băncii și un cont 
 
 ## Istoricul versiunilor
 
+### 1.0.3
+
+- Suma plății MIA POS este acum în MDL la cursul salvat în comandă: când moneda implicită a magazinului nu este MDL, totalul comenzii se convertește cu cursul MDL păstrat în comandă, iar aceeași sumă se verifică la confirmarea plății.
+- O comandă fără curs MDL (lipsă, zero sau invalid) nu se plătește cu această metodă: plata nu se creează, iar cumpărătorul vede mesajul că moneda nu este acceptată.
+- Dacă MDL nu se află în lista de monede a magazinului, plata nu se creează nici ea (ca și fără curs).
+
+### 1.0.2
+
+- Când cumpărătorul pornește din nou plata aceleiași comenzi (apasă de două ori butonul de plată sau plătește dintr-o a doua filă), modulul trimite către MIA POS aceeași cerere, astfel încât, cât timp plata anterioară încă poate fi achitată, cumpărătorul primește acea plată în loc de una nouă. Pentru aceasta este nevoie de un server MIA POS care returnează plata unei cereri repetate; un server fără această regulă creează o plată nouă, ca înainte.
+- Linkurile de revenire poartă un singur token pe comandă, calculat din cheia secretă, terminal și comandă. Revenirea verifică ultima plată a comenzii salvată cu acest token; pe pagina de succes, când aceasta nu este achitată, verifică și până la trei plăți anterioare ale comenzii, începând cu cea mai recentă, iar una achitată finalizează comanda la revenire, ca înainte. O plată anterioară achitată achită în continuare comanda și prin callback-ul ei.
+- Revenirea pe pagina de succes când plata nu este încă confirmată afișează mesajul „Plata dvs. este în curs de procesare” și nu modifică comanda: o actualizează callback-ul. Revenirea pe pagina de eșec funcționează ca înainte.
+
 ### 1.0.1
 
 - Comanda este marcată ca achitată doar după ce API-ul MIA POS confirmă plata: terminalul acestui magazin, comanda, suma ei și MDL. Callback-urile cu un câmp pe care MIA POS nu îl semnează, cu o valoare care conține `;` sau fără un câmp obligatoriu sunt refuzate.
 - Revenirea cumpărătorului pe pagina de succes sau de eșec poartă un token aleatoriu și modifică comanda doar după răspunsul API-ului.
-- Un link de revenire al cărui token nu corespunde niciunei plăți a comenzii (token greșit, lipsă sau care nu poate fi citit) afișează mesajul neutru „Plata dvs. este în curs de procesare” în loc de „Sesiune invalidă... Încercați din nou”, același răspuns fie că comanda există, fie că nu, ca un cumpărător care a plătit să nu plătească din nou. Comanda este actualizată de callback.
+- Un link de revenire al cărui token nu corespunde niciunei plăți a comenzii (token greșit, lipsă sau care nu poate fi citit) afișează mesajul neutru „Plata dvs. este în curs de procesare” în loc de „Sesiune invalidă... Încercați din nou”, ca un cumpărător care a plătit să nu plătească din nou. Comanda este actualizată de callback.
 - O plată confirmată care nu poate fi aplicată (comanda este închisă sau suma diferă) primește o notă pentru personal în istoricul comenzii; statusul comenzii nu se schimbă.
 - Înregistrările din istoricul comenzii trimise clientului nu mai conțin datele plății MIA POS; detaliile rămân în note pentru personal.
 - Cererile către API expiră după 10 secunde, iar cheia publică MIA POS este păstrată în cache.
 - Dacă cumpărătorul a pornit plata de două ori și a achitat codul QR anterior, acea plată achită comanda cât timp comanda încă așteaptă plata.
 - O plată confirmată pentru o comandă deja achitată cu altă plată este o posibilă plată dublă: comanda nu se schimbă, personalul primește nota „received but not applied (... possible double payment) - check manually”, iar în log se scrie o eroare.
 - Când cumpărătorul revine în timp ce un callback actualizează aceeași comandă, vede mesajul neutru „Plata dvs. este în curs de procesare” în loc de o eroare.
-- Orice callback refuzat înainte de verificarea semnăturii primește același răspuns, ca cel care trimite cererea să nu afle ce comenzi și terminale sunt ale acestui magazin.
+- Orice callback refuzat înainte de verificarea semnăturii primește același răspuns.
 - Pornirea unei plăți noi blochează comanda și o citește din nou: o comandă achitată sau închisă între timp își păstrează statusul și nu se pornește o plată nouă.
 - Refuzurile callback-urilor cu semnătură validă (comandă necunoscută, fără plată MIA POS, altă metodă de plată) și plățile care nu pot fi aplicate se scriu mereu în log ca erori, și cu logarea de depanare oprită.
 - Când o plată nu poate fi pornită, cumpărătorul vede un text fix de eroare; detaliile erorii API ajung doar în log.

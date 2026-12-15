@@ -21,14 +21,17 @@ class ControllerExtensionPaymentMia extends Controller
     // Seconds a cached MIA POS public key is used before it is fetched again (the shop's cache may drop it
     // sooner). The key is not secret.
     const PUBLIC_KEY_TTL = 86400;
-    // A cached key younger than this is not fetched again when a signature does not match it, so forged
-    // callbacks cannot make the shop call the API on every request.
+    // A cached key younger than this is not fetched again when a signature does not match it, so callbacks
+    // with a signature that does not match do not make the shop call the API on every request.
     const PUBLIC_KEY_MIN_AGE = 300;
     // Seconds after a failed key fetch before the key is fetched again, so a flood of callbacks while the key
     // is not cached does not turn into a flood of API calls.
     const PUBLIC_KEY_RETRY_SECONDS = 60;
     // Code of the errors pay() throws with a text of the module that the buyer may see as it is.
     const BUYER_ERROR = 7710301;
+    // Earlier payments of the order that a return to the success page asks the MIA POS API about: a buyer opens
+    // a few tabs at most, and the buyer waits for every answer.
+    const EARLIER_PAYMENTS_CHECKED = 3;
 
     public function __construct($registry)
     {
@@ -86,7 +89,7 @@ class ControllerExtensionPaymentMia extends Controller
 
         $order_id = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
         $orderBusy = false;
-        // The return token of the payment being started, left out of every text logged here.
+        // The order's return token, left out of every text logged here.
         $salt = '';
         try {
             $this->logIfDebug("Processing payment for order ID: $order_id", 'info');
@@ -108,8 +111,10 @@ class ControllerExtensionPaymentMia extends Controller
                 throw $this->buyerError('error_configuration');
             }
 
-            // Ensure the currency is MDL
-            if ($order_info['currency_code'] !== 'MDL') {
+            // The order must be in MDL with a usable exchange rate: the amount is sent in MDL
+            $amount = $this->orderAmountMdl($order_info);
+            if ($amount === null) {
+                $this->logError("Payment for order ID $order_id not started: the order has no usable MDL amount (currency code or exchange rate)");
                 throw $this->buyerError('error_currency_not_supported');
             }
 
@@ -119,14 +124,19 @@ class ControllerExtensionPaymentMia extends Controller
                 throw $this->buyerError('error_sdk_initialization');
             }
 
-            // Random per-payment token for the success and fail URLs: the buyer's return must carry it
-            $salt = bin2hex(random_bytes(16));
+            // The order's one token for the success and fail URLs, which the buyer's return must carry: every
+            // payment start of the order sends MIA POS the same request
+            $salt = $this->returnToken(
+                $this->config->get('payment_mia_terminal_id'),
+                $order_id,
+                $this->config->get('payment_mia_secret_key')
+            );
 
             // Build payment request data
             $payment_data = [
                 'terminalId' => $this->config->get('payment_mia_terminal_id'),
                 'orderId' => (string)$order_id,
-                'amount' => (float)number_format($order_info['total'], 2, '.', ''),
+                'amount' => (float)$amount,
                 'currency' => 'MDL',
                 'language' => $this->config->get('payment_mia_language'),
                 'payDescription' => sprintf($this->language->get('text_order_description'), $order_id),
@@ -224,6 +234,21 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
+     * The return token of the order's success and fail URLs: one per order, computed from the shop's secret key,
+     * the terminal and the order, so that every payment start of the order sends MIA POS the same request. It
+     * cannot be computed without the secret key.
+     *
+     * @param string $terminalId The terminal of the module's settings
+     * @param int    $orderId    The order
+     * @param string $secretKey  The merchant's secret key
+     * @return string 32 hexadecimal characters
+     */
+    private function returnToken($terminalId, $orderId, $secretKey)
+    {
+        return substr(hash_hmac('sha256', 'mia-pos-return-token|' . $terminalId . '|' . $orderId, (string)$secretKey), 0, 32);
+    }
+
+    /**
      * A note in the order history (not sent to the customer) that a payment could not be started, written
      * under the order lock with the order read again, so a status another request has just set is kept. An
      * error here, taking the lock included (the database may be down), is logged and does not hide the first
@@ -294,9 +319,7 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
 
-            // MIA POS signs the callbacks of every merchant of the bank with one key, and order numbers are
-            // easy to guess: the payment must be of this shop's terminal. This is checked before the order is
-            // looked up, so the answer tells nothing about which orders exist.
+            // The payment must be of this shop's terminal. This is checked before the order is looked up.
             $terminalId = (string)$this->config->get('payment_mia_terminal_id');
             if (!isset($result['terminalId']) || !is_string($result['terminalId']) || $result['terminalId'] !== $terminalId) {
                 $this->refuseCallback("the payment is not from this shop's terminal");
@@ -415,8 +438,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * Refuses a callback before its signature is verified. Every such refusal gets the same answer, so a
-     * caller cannot tell which terminal codes belong to the shop; the reason goes to the log only.
+     * Refuses a callback before its signature is verified. Every such refusal gets the same answer; the
+     * reason goes to the log only.
      */
     private function refuseCallback($reason, $alwaysLog = false)
     {
@@ -455,17 +478,24 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * The buyer's return to the success or fail URL. The token in the URL is random and saved with each
-     * payment started for the order; it is checked before anything about the order is read, so a guessed
-     * order number tells nothing. Only an order paid with MIA POS that still waits for payment is changed,
-     * and only by what the MIA POS API answers for the payment of that token: paid when the API shows a
-     * successful payment of this shop's terminal for this order, its total and MDL; failed or pending by the
-     * order's current payment only. An API error, an answer without a known status or an answer for another
-     * order, terminal or amount change nothing. A token that does not match, an API error and a successful
-     * payment that did not complete the order otherwise than by not matching it show the neutral "being
-     * processed" message: a buyer who has paid does not pay again. The other answers show the verification
-     * error, a successful payment that does not match the order with a line for the shop whatever the debug
-     * setting.
+     * The buyer's return to the success or fail URL. The token in the URL is the order's one token
+     * (returnToken()), saved with each payment started for the order: the links of the order's earlier payments
+     * carry it too, and the return checks the latest payment saved with it, the order's current one unless the
+     * terminal or the secret key changed since. A buyer who paid an earlier QR gets the order completed by that
+     * payment's callback. The token is checked before anything about the order is read.
+     * Only an order paid with MIA POS that still waits for payment is changed, and only by
+     * what the MIA POS API answers for the payment of that token: paid when the API shows a successful payment of
+     * this shop's terminal for this order, its total and MDL; failed or pending by the order's current payment,
+     * on the fail URL only. On the success URL, when that payment is not successful, the newest
+     * EARLIER_PAYMENTS_CHECKED earlier payments of the order saved with the same token are asked about, newest
+     * first, until an API error: the first successful one completes the order as on a return from it (a buyer
+     * with two tabs open paid the other QR). An API error, an answer without a known status or an answer for
+     * another order, terminal or amount change nothing. A token that does not match, an API error, a payment
+     * that is not successful on the success URL and a successful payment that did not complete the order
+     * otherwise than by not matching it show the neutral "being processed" message: a buyer who has paid does
+     * not pay again; so does an earlier payment that does not match the order. The other answers show the
+     * verification error, a successful payment that does not match the order with a line for the shop whatever
+     * the debug setting.
      */
     private function processRouteUrl($type)
     {
@@ -490,24 +520,35 @@ class ControllerExtensionPaymentMia extends Controller
                 return;
             }
         }
+        // The latest payment saved with the token: the order's current payment while the terminal and the secret
+        // key stay the same, as every payment of the order then has the order's one token. The payments started
+        // before one of them changed share another token, and the latest of them is matched; a payment that a
+        // version before 1.0.2 started with a random token matches only its own link. $isCurrentPayment tells
+        // whether the payment matched is the current one.
         $payId = null;
+        $sameToken = [];
         foreach ($startedPayments as $payment) {
             if (hash_equals($payment['salt'], $receivedSalt)) {
                 $payId = $payment['paymentId'];
+                // A payment saved again (a repeated request) counts once, at its latest place.
+                unset($sameToken[strtolower($payId)]);
+                $sameToken[strtolower($payId)] = $payId;
             }
         }
         if ($payId === null) {
             $this->logIfDebug("{$type} URL: missing or wrong token for order ID $orderId", 'error');
-            // The same answer whether the order exists or not. Not "invalid session, try again": a buyer who paid
+            // One answer for every token that does not match. Not "invalid session, try again": a buyer who paid
             // and returns with a link the order no longer matches would start a second payment.
             $this->redirectWithError('checkout/checkout', 'text_payment_processing');
             return;
         }
         $current = end($startedPayments);
         $isCurrentPayment = strtolower($payId) === strtolower($current['paymentId']);
+        // The order's earlier payments saved with the same token, newest first.
+        $earlierPayIds = array_reverse(array_slice(array_values($sameToken), 0, -1));
 
         try {
-            $this->processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment);
+            $this->processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment, $earlierPayIds);
         } catch (Throwable $e) {
             $this->returnFailed($type, $orderId, $e);
         }
@@ -515,9 +556,9 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * The buyer's return with a token that matches payment $payId of the order, the order's current payment
-     * when $isCurrentPayment: see processRouteUrl().
+     * when $isCurrentPayment, and its earlier payments $earlierPayIds, newest first: see processRouteUrl().
      */
-    private function processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment)
+    private function processVerifiedReturn($type, $orderId, $payId, $isCurrentPayment, $earlierPayIds)
     {
         $orderInfo = $this->model_checkout_order->getOrder($orderId);
         if (!$orderInfo || !$this->isMiaOrder($orderInfo)) {
@@ -552,6 +593,18 @@ class ControllerExtensionPaymentMia extends Controller
         $this->logIfDebug("Payment status response: " . $this->logText($this->paymentSummary($paymentStatus)), 'info');
 
         $status = $this->paymentStatus($paymentStatus);
+        $isEarlierPayment = false;
+        if ($type === 'Success' && ($this->isInProgressStatus($status) || $this->isFailedStatus($status))
+            && $this->paymentIsOfOrder($paymentStatus, $payId, $orderInfo)) {
+            // Back from the success page while the payment is not successful: the buyer may have paid an earlier
+            // payment of the order with the same link, which then completes the order as below.
+            $paid = $this->findPaidEarlierPayment($type, $orderId, $earlierPayIds);
+            if ($paid) {
+                list($payId, $paymentStatus) = $paid;
+                $status = $this->p_success;
+                $isEarlierPayment = true;
+            }
+        }
         if ($status === $this->p_success) {
             $outcome = $this->completeOrderByPayment($orderId, $payId, $paymentStatus, $type);
             if ($outcome === 'paid' || $outcome === 'already_paid') {
@@ -572,11 +625,12 @@ class ControllerExtensionPaymentMia extends Controller
             }
             if ($outcome === 'mismatch') {
                 // A successful payment for another amount, terminal, order or currency: the callback refuses it too,
-                // so the order does not complete by itself. The buyer gets the verification error and the shop, from
-                // the log whatever the debug setting, reconciles the payment by hand.
+                // so the order does not complete by itself. The buyer gets the verification error, or for an earlier
+                // payment the neutral message, the answer to the current payment that is not successful; the shop,
+                // from the log whatever the debug setting, reconciles the payment by hand.
                 $differ = $this->paymentDifferences($paymentStatus, $payId, $orderInfo);
                 $this->logError("{$type} URL: payment $payId of order ID $orderId is successful in MIA POS but does not match the order (differing: " . ($differ ? implode(', ', $differ) : 'unknown') . "), order not changed; the shop must check the payment");
-                $this->redirectWithError('checkout/checkout', 'error_payment_verification');
+                $this->redirectWithError('checkout/checkout', $isEarlierPayment ? 'text_payment_processing' : 'error_payment_verification');
                 return;
             }
             $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId not applied ($outcome), order not changed", 'error');
@@ -596,6 +650,14 @@ class ControllerExtensionPaymentMia extends Controller
             $this->redirectWithError('checkout/checkout', 'error_payment_verification');
             return;
         }
+        if ($type === 'Success') {
+            // Back from the success page, but neither the payment nor an earlier one asked about is successful:
+            // another payment of the order may have paid it, or the payment is not confirmed yet. The order is left
+            // to the callback, and the buyer, who may have paid, gets the neutral message.
+            $this->logIfDebug("{$type} URL: payment $payId of order ID $orderId is $status, order not changed, left to the callback", 'info');
+            $this->redirectWithError('checkout/checkout', 'text_payment_processing');
+            return;
+        }
         if (!$isCurrentPayment) {
             // An earlier payment of the order that did not succeed: the order waits for its newer payment.
             $this->logIfDebug("{$type} URL: earlier payment $payId of order ID $orderId is $status; order not changed", 'info');
@@ -610,6 +672,30 @@ class ControllerExtensionPaymentMia extends Controller
         }
         $this->setOrderStatusByPayment($orderId, 'pending', $payId, $paymentStatus, $type);
         $this->response->redirect($this->url->link('checkout/checkout', '', true));
+    }
+
+    /**
+     * The newest of the earlier payments $payIds (newest first) that the MIA POS API shows as successful, of the
+     * first EARLIER_PAYMENTS_CHECKED: [payment id, API answer], or null. An API error ends the search: the API is
+     * likely down, every further call would add to the buyer's wait, and the callback completes the order.
+     *
+     * @return array|null
+     */
+    private function findPaidEarlierPayment($type, $orderId, $payIds)
+    {
+        foreach (array_slice($payIds, 0, self::EARLIER_PAYMENTS_CHECKED) as $payId) {
+            try {
+                $payment = $this->miaSdk->getPaymentStatus($payId);
+            } catch (Exception $e) {
+                $this->logError("{$type} URL: status of earlier payment $payId for order ID $orderId could not be checked, order not changed: " . $this->logText($this->stripStatement($e->getMessage())));
+                return null;
+            }
+            $this->logIfDebug("Earlier payment status response: " . $this->logText($this->paymentSummary($payment)), 'info');
+            if ($this->paymentStatus($payment) === $this->p_success) {
+                return [$payId, $payment];
+            }
+        }
+        return null;
     }
 
     /**
@@ -929,8 +1015,27 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
+     * The amount to pay for the order in MDL with two decimals (the total is kept in the shop's default currency,
+     * so it is converted with the rate saved in the order), or null when the order is not in MDL, has no usable rate
+     * or MDL is not in the store's currency list.
+     * The payment request and the check of the payment both take the amount from here.
+     */
+    private function orderAmountMdl($orderInfo)
+    {
+        if (!isset($orderInfo['currency_code'], $orderInfo['currency_value'], $orderInfo['total'])
+            || $orderInfo['currency_code'] !== 'MDL'
+            || !$this->currency->has('MDL')
+            || !is_numeric($orderInfo['currency_value'])
+            || (float)$orderInfo['currency_value'] <= 0
+            || !is_numeric($orderInfo['total'])) {
+            return null;
+        }
+        return number_format((float)$this->currency->format($orderInfo['total'], 'MDL', (float)$orderInfo['currency_value'], false), 2, '.', '');
+    }
+
+    /**
      * The MIA POS API answer shows a successful payment of this shop's terminal for the order, to the cent
-     * of its total, in MDL (the only currency the payment is created in).
+     * of its amount in MDL (the only currency the payment is created in).
      */
     private function paymentMatchesOrder($payment, $payId, $orderInfo)
     {
@@ -938,8 +1043,15 @@ class ControllerExtensionPaymentMia extends Controller
             && isset($payment['amount'], $payment['currency'])
             && $payment['status'] === $this->p_success
             && is_numeric($payment['amount'])
-            && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$orderInfo['total'], 2, '.', '')
+            && $this->amountMatchesOrder($payment['amount'], $orderInfo)
             && strtoupper((string)$payment['currency']) === 'MDL';
+    }
+
+    /** The paid amount equals the order's amount in MDL to the cent; an order without one matches nothing. */
+    private function amountMatchesOrder($amount, $orderInfo)
+    {
+        $expected = $this->orderAmountMdl($orderInfo);
+        return $expected !== null && number_format((float)$amount, 2, '.', '') === $expected;
     }
 
     /**
@@ -961,8 +1073,7 @@ class ControllerExtensionPaymentMia extends Controller
         if (!isset($payment['terminalId']) || (string)$payment['terminalId'] !== (string)$this->config->get('payment_mia_terminal_id')) {
             $differ[] = 'terminalId';
         }
-        if (!isset($payment['amount']) || !is_numeric($payment['amount'])
-            || number_format((float)$payment['amount'], 2, '.', '') !== number_format((float)$orderInfo['total'], 2, '.', '')) {
+        if (!isset($payment['amount']) || !is_numeric($payment['amount']) || !$this->amountMatchesOrder($payment['amount'], $orderInfo)) {
             $differ[] = 'amount';
         }
         if (!isset($payment['currency']) || strtoupper((string)$payment['currency']) !== 'MDL') {
@@ -1282,8 +1393,8 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
-     * A text with the return token of a payment replaced by "[token]": an API error can echo the success and
-     * fail URLs, which carry it, and anybody who reads the log could then return as the buyer.
+     * A text with the return token of an order replaced by "[token]" before it is logged: an API error can
+     * echo the success and fail URLs, which carry the token.
      */
     private function hideToken($text, $token)
     {
@@ -1293,9 +1404,7 @@ class ControllerExtensionPaymentMia extends Controller
     /**
      * Builds the string MIA POS signs: the values of the result fields sorted by name, joined with ';'.
      * Field names and the separator are not signed, so only the fields MIA POS signs are accepted and no
-     * value may contain ';'; otherwise a re-split body could carry the signature of another result. The
-     * fields every result carries must be present and not empty, so values cannot be moved between optional
-     * fields.
+     * value may contain ';'. The fields every result carries must be present and not empty.
      *
      * @throws InvalidArgumentException For a field MIA POS does not sign, a value that cannot be signed or a
      *                                  missing required field.
@@ -1347,7 +1456,7 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * Logs an error even with debug off. The message can hold values from a callback (a payment id, for one):
-     * control characters are replaced, so a value cannot start a forged log entry. The SQL statement of a
+     * control characters are replaced, so each entry stays on one line. The SQL statement of a
      * database error is left out (cutStatement()).
      */
     private function logError($message)

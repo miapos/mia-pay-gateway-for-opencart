@@ -5,6 +5,8 @@
 
 define('H_T_VIC', 'TVIC0001');
 define('H_T_ATT', 'TATT0002');
+// The merchant secret key of the harness shop's payment settings.
+define('H_SECRET', 's1');
 define('H_P_VIC', '11111111-1111-4111-8111-111111111111');
 define('H_P_ATT', '22222222-2222-4222-8222-222222222222');
 define('H_P_OLD', '33333333-3333-4333-8333-333333333333');
@@ -121,10 +123,9 @@ function h_api($payId, $status, $amount, $terminal, $orderId)
     return $r;
 }
 
-/** The forged pair: G is the attacker's genuine (signed) result, F the forged body for the victim's order. */
+/** Two bodies for the refusal cases below. */
 function h_forgery($kind)
 {
-    // The attacker creates its own payment (own terminal, 1 MDL) with a crafted free-text orderId.
     $crafted = '5;2026-11-30T09:00:00;' . H_P_VIC . ';qr;SUCCESS';
     $g = h_result(H_P_ATT, 'SUCCESS', 1.00, H_T_ATT, $crafted);
     $f = array(
@@ -152,6 +153,30 @@ function h_forgery($kind)
 function h_token($i)
 {
     return md5('harness-token-' . $i);
+}
+
+/**
+ * The return token the module puts in the success and fail URLs of every payment of an order, computed here
+ * independently of the module: HMAC-SHA256 with the shop's secret key over the terminal and the order, the
+ * first 32 hex characters.
+ */
+function h_return_token($terminal, $orderId, $secret)
+{
+    return substr(hash_hmac('sha256', 'mia-pos-return-token|' . $terminal . '|' . $orderId, $secret), 0, 32);
+}
+
+/**
+ * The token the order keeps for the i-th payment started for order 5: h_token(i), or, for a state with
+ * 'one_token' (one token per order, as the module computes it), the order's token for every payment but those
+ * 'own_token' lists, computed with the secret key 'token_secret' when the state has one (the shop's key when
+ * the payments were started), otherwise with H_SECRET.
+ */
+function h_saved_token(array $state, $i)
+{
+    if (empty($state['one_token']) || in_array($i, isset($state['own_token']) ? $state['own_token'] : array(), true)) {
+        return h_token($i);
+    }
+    return h_return_token(H_T_VIC, 5, isset($state['token_secret']) ? $state['token_secret'] : H_SECRET);
 }
 
 /**
@@ -185,7 +210,9 @@ function h_token($i)
  * the named locks with it; 'persistent': the tables fail, the named locks still work). down_at_token: down
  * from the return's token read on. 'log_fails': the shop's
  * log (CS-Cart its database log, OpenCart its log file) fails for every entry, or, a number, for every entry
- * after that many.
+ * after that many. 'order_total', 'currency_value' (OpenCart): the order's total in the shop's default
+ * currency and the rate saved with the order, instead of '150.7500' and '1.00000000'. 'order_currency' (OpenCart):
+ * the order's currency code, instead of 'MDL'; 'no_mdl_in_table' (OpenCart): the shop's currency table has no MDL.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
  * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not apply to.
  */
@@ -218,10 +245,10 @@ function h_cases()
     $c['forgery_semicolon_resplit'] = array($base, $f, $g, array(400, 'pending', array()));
     list($g, $f) = h_forgery('extra');
     $c['forgery_extra_fields'] = array($base, $f, $g, array(400, 'pending', array()));
-    // forgery_semicolon_resplit is refused before the ';' check is reached (the forged result has no terminalId).
-    // These cases differ from a genuine callback only by one ';' in one value, and are signed over the values
-    // joined with ';' as they come: without the ';' check the signature verifies, and the callback pays the order,
-    // asks the API or gets another answer than the other refusals before the signature. The terminal case runs in
+    // forgery_semicolon_resplit is refused before the ';' check is reached (F has no terminalId).
+    // These cases differ from a genuine callback only by one ';' in one value and are signed over the values
+    // joined with ';' as they come; each must be refused with 400, the order pending and no API call, with the
+    // same answer as the other refusals before the signature. The terminal case runs in
     // a shop whose terminal is the changed value, so it is not refused as a foreign terminal. The amount case is
     // also refused by the number check. The control case is the same genuine callback with the optional SWIFT fields.
     $swift = $vic + array('swiftMessageId' => 'MSG-0001', 'swiftPayerBank' => 'MICBMD2X');
@@ -254,6 +281,31 @@ function h_cases()
     $c['api_other_terminal'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 6));
     $c['api_other_order'] = array($s, $vic, null, array(200, 'pending', array(H_P_VIC)));
+    // OpenCart: the order total is kept in the shop's default currency, the payment is in MDL at the rate saved
+    // with the order: 10.00 at 19.5 is 195.00 MDL. Only that amount pays the order, not the 10.00 of the total.
+    $unapplied = 'received but not applied (terminal, order, amount or currency differ)';
+    $conv = $base; $conv['order_total'] = '10.0000'; $conv['currency_value'] = '19.50000000';
+    $s = $conv; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['converted_order_paid_in_mdl'] = array($s, h_result(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'paid', array(H_P_VIC), null, null, false, array('marker' => H_P_VIC)), 'cscart' => null));
+    $s = $conv; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5));
+    $c['converted_order_total_in_default_currency_not_paid'] = array($s, h_result(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true, array('log' => 'amount or currency differ')), 'cscart' => null));
+    // An order without a usable rate (zero, empty, not a number) is paid by no amount.
+    foreach (array('zero' => '0', 'empty' => '', 'text' => 'abc') as $kind => $rate) {
+        $s = $base; $s['currency_value'] = $rate;
+        $c['order_without_rate_' . $kind . '_not_paid'] = array($s, $vic, null, array(
+            'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
+    }
+    // A shop whose currency table has no MDL (the decimal places of MDL are unknown) pays no order by any amount.
+    $s = $conv; $s['no_mdl_in_table'] = true; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['no_mdl_in_currency_table_not_paid'] = array($s, h_result(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
+    // An order in another currency than MDL (here EUR at rate 1) is paid by no amount either, even 10.00 in MDL.
+    $s = $base; $s['order_total'] = '10.0000'; $s['currency_value'] = '1.00000000'; $s['order_currency'] = 'EUR';
+    $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5));
+    $c['order_in_other_currency_not_paid'] = array($s, h_result(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
     $s = $base; $s['api'] = 'down';
     $c['api_unreachable'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
     // The status call fails (a revoked key, for one): the log has it whatever the log settings, CS-Cart's PHP
@@ -639,7 +691,7 @@ function h_cases()
     ));
     $s = $base; $s['method'] = 'same_settings';
     $c['order_method_with_same_api_settings'] = array($s, $vic, null, array(200, 'paid', array(H_P_VIC)));
-    // A value of a signed callback with a line break cannot start a forged log entry.
+    // A line break in a value of a signed callback stays inside one log entry.
     $s = $base; $s['payments'] = array(); $s['debug'] = false;
     $c['signed_refusal_payment_id_with_line_break'] = array($s, h_result(H_P_VIC . "\nHARNESS_FAKE_ENTRY", 'SUCCESS', 150.75, H_T_VIC, 5), null, array(
         400, 'pending', array(), 'received but not applied (order has no MIA POS payment)', null, true, array('log_line_break_mark' => 'HARNESS_FAKE_ENTRY')));
@@ -671,11 +723,11 @@ function h_cases()
     return $c;
 }
 
-/** Return cases that must look the same to the buyer: nothing tells whether the order exists. */
+/** Return cases that must look the same to the buyer. */
 function h_neutral_redirect_cases($plugin)
 {
     // A token that cannot be read gets the same answer. CS-Cart keeps the token of the latest payment only: the
-    // return from an earlier payment is one of them.
+    // return from an earlier payment with a token of its own (a version before 1.0.2) is one of them.
     $same = array('r_empty_token', 'r_wrong_token', 'r_token_not_a_string', 'r_unknown_order_same_answer', 'r_token_read_fails');
     return $plugin === 'cscart'
         ? array_merge($same, array('r_earlier_payment_expired', 'r_earlier_payment_success'))
@@ -714,21 +766,50 @@ function h_unapplied_success_cases()
 }
 
 /**
+ * Returns to the success URL whose payment the API shows as not successful, in progress or ended, and, for
+ * OpenCart, no earlier payment of the order asked about completes it: the order is left to the callback (see
+ * h_redirect_cases()). CS-Cart asks about the current payment only.
+ */
+function h_unconfirmed_success_cases($plugin)
+{
+    $cases = array('r_api_expired', 'r_api_pending', 'r_api_pending_order_failed_not_reopened', 'r_earlier_payment_expired',
+        'r_earlier_paid_other_amount', 'r_earlier_paid_other_terminal', 'r_earlier_paid_beyond_the_newest_three',
+        'r_earlier_api_error_stops_search', 'r_earlier_with_other_token_not_asked');
+    return $plugin === 'cscart'
+        ? array_merge($cases, array('r_earlier_paid_current_pending', 'r_earlier_paid_current_created', 'r_earlier_paid_current_failed'))
+        : $cases;
+}
+
+/**
+ * The answer to a return to the success URL whose payment $payId the API shows with $status, not successful:
+ * the order keeps $orderStatus, no lock is taken, the buyer gets the neutral "being processed" message.
+ */
+function h_unconfirmed_success_answer($payId, $status, $orderStatus = 'pending')
+{
+    return array($orderStatus, array($payId), 'checkout', 'text_payment_processing', true,
+        array('locks' => 0, 'log' => 'payment ' . $payId . ' of order ID 5 is ' . $status . ', order not changed, left to the callback'));
+}
+
+/**
  * Every return above that does not complete the order gets one answer across the lists: the token does not
- * match or cannot be read, an error stops the return, or a successful payment that matches the order is not
- * applied. OpenCart reads its texts from files: a database outage gets the same answer too. CS-Cart reads them
- * from the database: an outage gets the English text, so h_outage_answer_cases() stays a list of its own
- * there.
+ * match or cannot be read, an error stops the return, a successful payment that matches the order is not
+ * applied, or the payment of a return to the success URL is not successful. OpenCart reads its texts from
+ * files: a database outage gets the same answer too. CS-Cart reads them from the database: an outage gets the
+ * English text, so h_outage_answer_cases() stays a list of its own there.
  */
 function h_all_neutral_answer_cases($plugin)
 {
     $all = array_merge(h_neutral_redirect_cases($plugin), h_exception_answer_cases(), h_unapplied_success_cases(),
-        $plugin === 'opencart' ? h_outage_answer_cases() : array());
+        h_unconfirmed_success_cases($plugin), $plugin === 'opencart' ? h_outage_answer_cases() : array());
     return array_values(array_unique($all));
 }
 
 /**
- * The buyer's return (success/fail URL). 'token': current | earlier | a literal | array. Expectation:
+ * The buyer's return. 'url': success (default) | fail, the URL returned to. 'token': current | earlier | a
+ * literal | array. 'one_token': every payment of the order was saved with the order's one token
+ * (h_saved_token()), except the payments whose indexes 'own_token' lists, saved with a token of their own;
+ * 'token_secret': the secret key that token was computed with, before the shop's key changed to H_SECRET.
+ * Expectation:
  * (status, api calls, page: success|checkout|failure, error message key without prefix or null, optional
  * no status change, optional extras); per plugin where they differ, null for a plugin the case does not
  * apply to.
@@ -736,11 +817,11 @@ function h_all_neutral_answer_cases($plugin)
 function h_redirect_cases()
 {
     $okApi = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
-    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true, 'order' => 5, 'token' => 'current');
+    $base = array('status' => 'pending', 'payments' => array(H_P_VIC), 'api' => $okApi, 'fail_update' => false, 'lock' => 'ok', 'mia_order' => true, 'order' => 5, 'token' => 'current', 'url' => 'success');
     $c = array();
     $c['r_genuine_success'] = array($base, array('paid', array(H_P_VIC), 'success', null));
     // A token that does not match: one neutral answer, "your payment is being processed" (CS-Cart also for the
-    // token of an earlier payment of the order), the same whether the order exists or not. Not "invalid
+    // token of an earlier payment of the order), also for an order that does not exist. Not "invalid
     // session, try again": a buyer who has paid would start a second payment.
     $neutral = array('pending', array(), 'checkout', 'text_payment_processing');
     $s = $base; $s['token'] = '';
@@ -751,7 +832,7 @@ function h_redirect_cases()
     $c['r_token_not_a_string'] = array($s, $neutral);
     $s = $base; $s['order'] = 999;
     $c['r_unknown_order_same_answer'] = array($s, $neutral);
-    // With debug off, a return with a token that does not match reaches no log (anybody can send one).
+    // With debug off, a return with a token that does not match reaches no log.
     $s = $base; $s['token'] = 'mia_656e0f1a2b3c4.12345678'; $s['debug'] = false;
     $c['r_wrong_token_debug_off_not_logged'] = array($s, array('pending', array(), 'checkout', 'text_payment_processing', null, array('no_log' => 'token')));
     $s = $base; $s['mia_order'] = false;
@@ -772,14 +853,38 @@ function h_redirect_cases()
         array('log' => 'could not be checked, order not changed: cURL error', 'errlog' => 'could not be checked, order not changed: cURL error')));
     $s = $base; $a = h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5); unset($a['status']); $s['api'] = array(H_P_VIC => $a);
     $c['r_api_answer_without_status'] = array($s, array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification'));
+    // OpenCart: the order total is in the shop's default currency (10.00), the payment in MDL at the order's rate
+    // (195.00). The buyer's return completes the order for the payment of 195.00, not for one of 10.00.
+    $conv = $base; $conv['order_total'] = '10.0000'; $conv['currency_value'] = '19.50000000';
+    $s = $conv; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['r_converted_order_success'] = array($s, array('opencart' => array('paid', array(H_P_VIC), 'success', null), 'cscart' => null));
+    $s = $conv; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5));
+    $c['r_converted_order_total_in_default_currency'] = array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+        array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
+    $s = $conv; $s['no_mdl_in_table'] = true; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['r_no_mdl_in_currency_table'] = array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+        array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
+    $s = $base; $s['currency_value'] = '0';
+    $c['r_order_without_rate'] =array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+        array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
+    // The payment is not successful (yet): on the success URL the order is not changed and the buyer gets the
+    // neutral "being processed" message (h_unconfirmed_success_cases()), the callback completes or fails the
+    // order; the fail URL fails the order, or sets it to pending while the payment is in progress.
+    $failed = array('opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed'), 'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5));
-    $c['r_api_expired'] = array($s, array('opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed'), 'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed')));
+    $c['r_api_expired'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'EXPIRED'));
+    $s['url'] = 'fail';
+    $c['r_fail_url_api_expired'] = array($s, $failed);
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'paid';
     $c['r_api_expired_order_paid'] = array($s, array('paid', array(), 'success', null));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'cancelled';
     $c['r_api_expired_order_cancelled'] = array($s, array('cancelled', array(), 'checkout', 'error_payment_verification'));
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
-    $c['r_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
+    $c['r_api_pending'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'PENDING'));
+    $s['url'] = 'fail';
+    $c['r_fail_url_api_pending'] = array($s, array('pending', array(H_P_VIC), 'checkout', null));
+    $s['url'] = 'success'; $s['status'] = 'failed';
+    $c['r_api_pending_order_failed_not_reopened'] = array($s, h_unconfirmed_success_answer(H_P_VIC, 'PENDING', 'failed'));
     // The API shows the payment as successful for another amount, terminal or order: the callback refuses it
     // too, so the order does not complete by itself. The verification error, the order not changed, and with
     // debug off a line for the shop that names the payment, the order and the field that differs (CS-Cart: in
@@ -822,7 +927,7 @@ function h_redirect_cases()
         'cscart' => array('pending', array(H_P_VIC), 'checkout', 'Your payment is being processed. The order status will be updated shortly.'),
     ));
     // A reload of the fail page: no second history entry, no second mail.
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'failed';
+    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5)); $s['status'] = 'failed'; $s['url'] = 'fail';
     $c['r_api_expired_order_already_failed'] = array($s, array(
         'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', true, array('new_rows' => 0)),
         'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', true),
@@ -831,12 +936,63 @@ function h_redirect_cases()
     $s = $base; $s['lock'] = 'concurrent_paid';
     $c['r_concurrent_request_paid_it'] = array($s, array('paid', array(H_P_VIC), 'checkout', 'text_payment_processing', true,
         array('note' => 'order already marked paid, no MIA POS payment recorded as paying it, possible double payment', 'notes_count' => 1)));
-    // The buyer returns from an earlier payment of the order (CS-Cart keeps only the latest token).
+    // The buyer returns from an earlier payment of the order with a token of its own, as versions before 1.0.2
+    // gave each payment a random one (CS-Cart keeps only the latest token).
     $two = $base; $two['payments'] = array(H_P_OLD, H_P_VIC); $two['token'] = 'earlier';
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
-    $c['r_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    $c['r_earlier_payment_expired'] = array($s, array('opencart' => h_unconfirmed_success_answer(H_P_OLD, 'EXPIRED'), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    $s['url'] = 'fail';
+    $c['r_fail_url_earlier_payment_expired'] = array($s, array('opencart' => array('pending', array(H_P_OLD), 'checkout', null), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
     $s = $two; $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
     $c['r_earlier_payment_success'] = array($s, array('opencart' => array('paid', array(H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)), 'cscart' => array('pending', array(), 'checkout', 'text_payment_processing')));
+    // With one token per order, the link of an earlier payment carries the token of the current one: the return
+    // checks the order's current (latest) payment, not the earlier one.
+    $s = $two; $s['one_token'] = true;
+    $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_one_token_return_checks_current_payment'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
+    // The shop's secret key changed after the payments were started: the return is checked against the token
+    // saved with them, not one computed from the new key, so it is still accepted and checks the current payment.
+    $s['token_secret'] = 'harness-secret-before-change';
+    $c['r_secret_changed_saved_token_still_accepted'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, array('marker' => H_P_VIC)));
+    // Two payments of the order were live and the buyer paid the earlier one, while the current one, which the
+    // one token leads to, is in progress or ended. On the success URL OpenCart asks about the order's earlier
+    // payments saved with the same token, newest first, and the paid one completes the order, as the earlier
+    // payment's own token did before 1.0.2. CS-Cart keeps the current payment only: the order is not changed,
+    // the buyer gets the neutral message and the callback of the paid payment completes the order. The fail URL
+    // answers by the current payment as before.
+    foreach (array('PENDING', 'CREATED', 'FAILED') as $status) {
+        $s = $two; $s['one_token'] = true;
+        $s['api'] = array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5), H_P_VIC => h_api(H_P_VIC, $status, 150.75, H_T_VIC, 5));
+        $c['r_earlier_paid_current_' . strtolower($status)] = array($s, array(
+            'opencart' => array('paid', array(H_P_VIC, H_P_OLD), 'success', null, false, array('marker' => H_P_OLD)),
+            'cscart' => h_unconfirmed_success_answer(H_P_VIC, $status),
+        ));
+        $s['url'] = 'fail';
+        $c['r_fail_url_earlier_paid_current_' . strtolower($status)] = array($s, $status === 'FAILED' ? $failed : array('pending', array(H_P_VIC), 'checkout', null));
+    }
+    // The current payment is pending and none of the earlier payments asked about completes the order: an
+    // earlier payment paid for another amount or terminal (a line for the shop in the log), an earlier payment
+    // the API cannot answer for (the search stops there), a paid payment older than the newest three earlier
+    // ones, or one saved with another token (never asked). The order is not changed, the buyer gets the neutral
+    // message. A payment saved twice is asked about once.
+    $pending = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5));
+    $leftToCallback = h_unconfirmed_success_answer(H_P_VIC, 'PENDING');
+    foreach (array('amount' => array(1.00, H_T_VIC, 'amount'), 'terminal' => array(150.75, H_T_ATT, 'terminalId')) as $kind => $a) {
+        $s = $two; $s['one_token'] = true; $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', $a[0], $a[1], 5));
+        $c['r_earlier_paid_other_' . $kind] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD), 'checkout', 'text_payment_processing', true,
+            array('log' => 'payment ' . H_P_OLD . ' of order ID 5 is successful in MIA POS but does not match the order (differing: ' . $a[2] . ')'))));
+    }
+    $s = $base; $s['one_token'] = true; $s['payments'] = array(H_P_UNK, H_P_OLD, H_P_VIC); $s['api'] = $pending + array(H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_api_error_stops_search'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD), 'checkout', 'text_payment_processing', true,
+        array('locks' => 0, 'log' => 'status of earlier payment ' . H_P_OLD . ' for order ID 5 could not be checked, order not changed'))));
+    $s = $base; $s['one_token'] = true; $s['payments'] = array(H_P_UNK, H_P_ATT, H_P_NEW, H_P_OLD, H_P_VIC);
+    $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'EXPIRED', 150.75, H_T_VIC, 5), H_P_NEW => h_api(H_P_NEW, 'PENDING', 150.75, H_T_VIC, 5),
+        H_P_ATT => h_api(H_P_ATT, 'CREATED', 150.75, H_T_VIC, 5), H_P_UNK => h_api(H_P_UNK, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_paid_beyond_the_newest_three'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC, H_P_OLD, H_P_NEW, H_P_ATT), 'checkout', 'text_payment_processing', true, array('locks' => 0))));
+    $s['payments'] = array(H_P_UNK, H_P_OLD, H_P_OLD, H_P_OLD, H_P_VIC);
+    $c['r_earlier_saved_twice_asked_once'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('paid', array(H_P_VIC, H_P_OLD, H_P_UNK), 'success', null, false, array('marker' => H_P_UNK))));
+    $s = $two; $s['token'] = 'current'; $s['one_token'] = true; $s['own_token'] = array(0); $s['api'] = $pending + array(H_P_OLD => h_api(H_P_OLD, 'SUCCESS', 150.75, H_T_VIC, 5));
+    $c['r_earlier_with_other_token_not_asked'] = array($s, array('cscart' => $leftToCallback, 'opencart' => array('pending', array(H_P_VIC), 'checkout', 'text_payment_processing', true, array('locks' => 0))));
     // The buyer returns from the current payment while another payment of the order has just paid
     // it (both QRs paid): a staff note on the possible double payment, an error in the log, the neutral
     // "being processed" page. Extras (index 5) as for callbacks.
@@ -896,18 +1052,18 @@ function h_redirect_cases()
             'redirect_url' => 'checkout/checkout', 'log' => 'could not be checked: Error: HARNESS_SQL_DETAIL')),
     ));
     // Of the API answer, the logs (CS-Cart's event log included) keep the identifiers and the fields compared
-    // with the order only, not the data of the payer the API may send: on the return that pays, fails or
-    // re-opens the order, with debug logging on.
+    // with the order only, not the data of the payer the API may send: on the return that pays (success URL),
+    // fails or re-opens the order (fail URL), with debug logging on.
     $payer = array('payerName' => H_PAYER, 'payerIban' => H_PAYER . '_IBAN');
     $x = array('log' => 'Payment status response: {"paymentId":"' . H_P_VIC . '","orderId":"5","status":"', 'nowhere' => H_PAYER);
     $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 150.75, H_T_VIC, 5) + $payer);
     $c['r_paid_api_answer_logged_without_payer'] = array($s, array('paid', array(H_P_VIC), 'success', null, false, $x));
-    $s = $base; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5) + $payer);
+    $s = $base; $s['url'] = 'fail'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'EXPIRED', 150.75, H_T_VIC, 5) + $payer);
     $c['r_expired_api_answer_logged_without_payer'] = array($s, array(
         'opencart' => array('failed', array(H_P_VIC), 'failure', 'error_payment_failed', false, $x),
         'cscart' => array('failed', array(H_P_VIC), 'checkout', 'payment_failed', false, $x),
     ));
-    $s = $base; $s['status'] = 'failed'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5) + $payer);
+    $s = $base; $s['url'] = 'fail'; $s['status'] = 'failed'; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'PENDING', 150.75, H_T_VIC, 5) + $payer);
     $c['r_pending_api_answer_logged_without_payer'] = array($s, array('pending', array(H_P_VIC), 'checkout', null, false, $x));
     // The order is paid, then an error stops the return (a mail that cannot be sent): the success page.
     $s = $base; $s['throw_after_status'] = true; $s['debug'] = false;
@@ -945,9 +1101,9 @@ function h_redirect_case($name)
     $state = $cases[$name][0];
     $n = count($state['payments']);
     if ($state['token'] === 'current') {
-        $token = h_token($n - 1);
+        $token = h_saved_token($state, $n - 1);
     } elseif ($state['token'] === 'earlier') {
-        $token = h_token(0);
+        $token = h_saved_token($state, 0);
     } else {
         $token = $state['token'];
     }
@@ -975,9 +1131,10 @@ function h_redirect_expect($name, $plugin)
 /**
  * Payment start for order 5 (CS-Cart processPaymentRequest, OpenCart pay()). 'create': throw (default) | ok |
  * error_with_details (the API error text holds a URL and a marker) | error_echoing_urls (the API error text
- * holds the success and fail URLs of the request). Expectation: (status, createPayment calls,
- * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not
- * apply to.
+ * holds the success and fail URLs of the request). 'order': the order the payment starts for, instead of 5.
+ * 'secret': the shop's secret key, instead of H_SECRET. 'one_token': as in h_redirect_cases(). Expectation:
+ * (status, createPayment calls, optional extras, see h_extras_ok()); per plugin where they differ, null for a
+ * plugin the case does not apply to.
  */
 function h_pay_cases()
 {
@@ -1078,7 +1235,68 @@ function h_pay_cases()
     $c['p_guest_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
     $s = $base; $s['create'] = 'ok';
     $c['p_order_not_rebuilt_from_cart'] = array($s, array('pending', 1, array('recorded' => true, 'rebuilds' => 0)));
+    // One return token per order, the HMAC of h_return_token(): pressing "Pay" again for the order sends the same
+    // request (h_pay_pairs()), which MIA POS answers with the earlier payment while it can still be paid. The
+    // first press for a new order, the next one while the order waits for that payment (the same payment comes
+    // back); another order and another secret key give other tokens.
+    $token = h_return_token(H_T_VIC, 5, H_SECRET);
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok';
+    $c['p_order_started'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => $token)));
+    $s = $base; $s['payments'] = array(H_P_NEW); $s['one_token'] = true; $s['create'] = 'ok';
+    $c['p_order_started_again'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => $token)));
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok'; $s['order'] = 6;
+    $c['p_other_order_started'] = array($s, array('pending', 1, array('recorded' => true, 'return_token' => h_return_token(H_T_VIC, 6, H_SECRET))));
+    $s = $base; $s['status'] = 'new'; $s['payments'] = array(); $s['create'] = 'ok'; $s['secret'] = 'harness-other-secret';
+    $c['p_order_started_with_other_secret'] = array($s, array('pending', 1, array('recorded' => true,
+        'return_token' => h_return_token(H_T_VIC, 5, 'harness-other-secret'))));
+    // OpenCart: the order total is in the shop's default currency; the payment is created in MDL, the total times
+    // the rate saved with the order, rounded to two decimals ('create_amount').
+    foreach (array(
+        'p_amount_converted_at_order_rate' => array('10.0000', '19.50000000', 195.00),
+        'p_amount_converted_rounded_to_cents' => array('3.3333', '1.5', 5.00),
+        'p_amount_in_default_mdl_unchanged' => array('150.7500', '1.00000000', 150.75),
+    ) as $name => $a) {
+        $s = $base; $s['create'] = 'ok'; $s['order_total'] = $a[0]; $s['currency_value'] = $a[1];
+        $c[$name] = array($s, array('opencart' => array('pending', 1, array('recorded' => true, 'create_amount' => $a[2])), 'cscart' => null));
+    }
+    // An order without a usable rate (zero, empty, not a number, negative) starts no payment: the current rate of the
+    // currency table is not taken instead.
+    foreach (array('zero' => '0', 'empty' => '', 'text' => 'abc', 'negative' => '-1.5') as $kind => $rate) {
+        $s = $base; $s['create'] = 'ok'; $s['currency_value'] = $rate;
+        $c['p_order_without_rate_' . $kind . '_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
+            'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
+    }
+    // No payment starts either when MDL is not in the shop's currency table (the order has a rate of 19.5), or when
+    // the order is in another currency than MDL (EUR at rate 1).
+    $s = $base; $s['create'] = 'ok'; $s['order_total'] = '10.0000'; $s['currency_value'] = '19.50000000'; $s['no_mdl_in_table'] = true;
+    $c['p_no_mdl_in_currency_table_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
+        'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
+    $s = $base; $s['create'] = 'ok'; $s['order_total'] = '10.0000'; $s['currency_value'] = '1.00000000'; $s['order_currency'] = 'EUR';
+    $c['p_order_in_other_currency_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
+        'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
+    // Without the secret key no payment starts, and the buyer gets a text of the module (CS-Cart: not
+    // configured; OpenCart: its API client is not set up without the key).
+    $s = $base; $s['create'] = 'ok'; $s['secret'] = '';
+    $c['p_no_secret_key_no_payment'] = array($s, array(
+        'cscart' => array('pending', 0, array('shown' => 'error_configuration', 'recorded' => false, 'no_changes' => true)),
+        'opencart' => array('pending', 0, array('shown' => 'error_sdk_initialization', 'recorded' => false, 'no_changes' => true)),
+    ));
     return $c;
+}
+
+/**
+ * Pairs of payment starts of h_pay_cases(), each run in a PHP process of its own, as two presses of "Pay" are
+ * two requests: [case, case, true when their createPayment requests must be the same, every field, or false
+ * when the return tokens of their success and fail URLs must differ]. run_plugin.php compares the first
+ * createPayment request of each case.
+ */
+function h_pay_pairs()
+{
+    return array(
+        'p_pair_same_order_same_request' => array('p_order_started', 'p_order_started_again', true),
+        'p_pair_other_order_other_token' => array('p_order_started', 'p_other_order_started', false),
+        'p_pair_other_secret_other_token' => array('p_order_started', 'p_order_started_with_other_secret', false),
+    );
 }
 
 /** Genuine results as ecomm-svc sends them (JSON numbers as Jackson writes them), for the sign-string identity check. */
