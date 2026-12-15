@@ -105,6 +105,9 @@ $GLOBALS['H'] = array(
     // The order's total (in the shop's default currency) and the exchange rate saved with the order.
     'order_total' => isset($state['order_total']) ? $state['order_total'] : '150.7500',
     'currency_value' => isset($state['currency_value']) ? $state['currency_value'] : '1.00000000',
+    // The currency of the order (MDL unless the scenario says otherwise) and whether MDL is in the shop's currency table.
+    'order_currency' => isset($state['order_currency']) ? $state['order_currency'] : 'MDL',
+    'no_mdl_in_table' => !empty($state['no_mdl_in_table']),
     // The shop's order: 5, or the order of a payment start scenario with 'order'.
     'order' => $isPay && isset($state['order']) ? (int)$state['order'] : 5,
     // The shop's secret key.
@@ -243,7 +246,7 @@ class H_OrderModel
         if ((int)$id !== $GLOBALS['H']['order']) {
             return false;
         }
-        return array('order_id' => (string)$GLOBALS['H']['order'], 'order_status_id' => (string)$GLOBALS['H']['status'], 'total' => $GLOBALS['H']['order_total'], 'currency_code' => 'MDL',
+        return array('order_id' => (string)$GLOBALS['H']['order'], 'order_status_id' => (string)$GLOBALS['H']['status'], 'total' => $GLOBALS['H']['order_total'], 'currency_code' => $GLOBALS['H']['order_currency'],
             'currency_value' => $GLOBALS['H']['currency_value'],
             'payment_code' => $GLOBALS['H']['mia_order'] ? 'mia' : 'cod', 'payment_firstname' => 'A', 'payment_lastname' => 'B',
             'telephone' => '+37369000000', 'email' => 'a@example.invalid');
@@ -307,16 +310,31 @@ class H_OrderModel
 /**
  * As OpenCart's Cart\Currency::format() with $format false: the number times the rate, rounded to the currency's
  * decimal places; an empty rate is replaced by the current one from the currency table (here 17, not 1, so that
- * a module that passes an empty rate shows).
+ * a module that passes an empty rate shows); a currency that is not in the table is converted with the given rate
+ * to two decimal places. has() is as OpenCart's: whether the currency is in the table; a scenario with
+ * 'no_mdl_in_table' has a table without MDL.
  */
 class H_Currency
 {
     private $table = array('MDL' => array('value' => 17.0, 'decimal_place' => 2));
 
+    public function __construct()
+    {
+        if ($GLOBALS['H']['no_mdl_in_table']) {
+            unset($this->table['MDL']);
+        }
+    }
+
+    public function has($currency)
+    {
+        return isset($this->table[$currency]);
+    }
+
     public function format($number, $currency, $value = '', $format = true)
     {
         if (!isset($this->table[$currency])) {
-            return $number;
+            // As OpenCart: a currency that is not in the table has two decimal places, and only a given rate converts.
+            return $value ? round((float)$number * $value, 2) : $number;
         }
         if (!$value) {
             $value = $this->table[$currency]['value'];

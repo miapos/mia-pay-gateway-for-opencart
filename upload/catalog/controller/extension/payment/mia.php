@@ -1016,13 +1016,15 @@ class ControllerExtensionPaymentMia extends Controller
 
     /**
      * The amount to pay for the order in MDL with two decimals (the total is kept in the shop's default currency,
-     * so it is converted with the rate saved in the order), or null when the order is not in MDL or has no usable rate.
+     * so it is converted with the rate saved in the order), or null when the order is not in MDL, has no usable rate
+     * or MDL is not in the store's currency list.
      * The payment request and the check of the payment both take the amount from here.
      */
     private function orderAmountMdl($orderInfo)
     {
         if (!isset($orderInfo['currency_code'], $orderInfo['currency_value'], $orderInfo['total'])
             || $orderInfo['currency_code'] !== 'MDL'
+            || !$this->currency->has('MDL')
             || !is_numeric($orderInfo['currency_value'])
             || (float)$orderInfo['currency_value'] <= 0
             || !is_numeric($orderInfo['total'])) {

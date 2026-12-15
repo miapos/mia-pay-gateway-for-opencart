@@ -42,6 +42,8 @@ This plugin integrates MIA POS as a payment method in your OpenCart store. MIA P
 1. In **Extensions > Installer**, upload the new **mia-pay-gateway.ocmod.zip**. It replaces the module files and keeps the settings.
 2. Do not uninstall and reinstall the payment method in **Extensions > Extensions**: uninstalling deletes its settings, and orders waiting for a MIA POS payment cannot be completed until you enter them again.
 3. Orders paid by MIA POS before the update carry the paying payment in the order history, and the module still reads it there.
+4. A payment started on version 1.0.2 in a store whose default currency is not MDL does not match by amount after the update to 1.0.3, and the order is not marked paid; the order gets a note for the staff. Check such orders manually and, if needed, ask the buyer to pay again. It is best to update when there are no started but unpaid MIA POS payments.
+5. When the default currency is MDL, the amount does not change as long as the MDL currency has two decimal places in the store (the amount is rounded to the number of decimal places of the MDL currency in the store).
 
 ## Configuration
 
@@ -74,6 +76,7 @@ To test the plugin, you must use the bank's test environment and a test MIA POS 
 
 - The MIA POS payment amount is now in MDL at the rate saved with the order: when the store's default currency is not MDL, the order total is converted with the MDL exchange rate stored in the order, and the same amount is checked when the payment is confirmed.
 - An order without a MDL exchange rate (a missing, zero or invalid rate) is not paid with this method: no payment is created and the buyer sees the message that the currency is not supported.
+- If MDL is not in the store's currency list, no payment is created either (as without a rate).
 
 ### 1.0.2
 

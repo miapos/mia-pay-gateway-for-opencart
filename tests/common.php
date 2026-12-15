@@ -211,7 +211,8 @@ function h_saved_token(array $state, $i)
  * from the return's token read on. 'log_fails': the shop's
  * log (CS-Cart its database log, OpenCart its log file) fails for every entry, or, a number, for every entry
  * after that many. 'order_total', 'currency_value' (OpenCart): the order's total in the shop's default
- * currency and the rate saved with the order, instead of '150.7500' and '1.00000000'.
+ * currency and the rate saved with the order, instead of '150.7500' and '1.00000000'. 'order_currency' (OpenCart):
+ * the order's currency code, instead of 'MDL'; 'no_mdl_in_table' (OpenCart): the shop's currency table has no MDL.
  * Expectation: (code, status, api calls, optional note substring, optional stored id, optional no status change,
  * optional extras, see h_extras_ok()); per plugin where they differ, null for a plugin the case does not apply to.
  */
@@ -296,6 +297,15 @@ function h_cases()
         $c['order_without_rate_' . $kind . '_not_paid'] = array($s, $vic, null, array(
             'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
     }
+    // A shop whose currency table has no MDL (the decimal places of MDL are unknown) pays no order by any amount.
+    $s = $conv; $s['no_mdl_in_table'] = true; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['no_mdl_in_currency_table_not_paid'] = array($s, h_result(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
+    // An order in another currency than MDL (here EUR at rate 1) is paid by no amount either, even 10.00 in MDL.
+    $s = $base; $s['order_total'] = '10.0000'; $s['currency_value'] = '1.00000000'; $s['order_currency'] = 'EUR';
+    $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5));
+    $c['order_in_other_currency_not_paid'] = array($s, h_result(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5), null, array(
+        'opencart' => array(200, 'pending', array(H_P_VIC), $unapplied, null, true), 'cscart' => null));
     $s = $base; $s['api'] = 'down';
     $c['api_unreachable'] = array($s, $vic, null, array(503, 'pending', array(H_P_VIC)));
     // The status call fails (a revoked key, for one): the log has it whatever the log settings, CS-Cart's PHP
@@ -851,8 +861,11 @@ function h_redirect_cases()
     $s = $conv; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 10.00, H_T_VIC, 5));
     $c['r_converted_order_total_in_default_currency'] = array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
         array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
+    $s = $conv; $s['no_mdl_in_table'] = true; $s['api'] = array(H_P_VIC => h_api(H_P_VIC, 'SUCCESS', 195.00, H_T_VIC, 5));
+    $c['r_no_mdl_in_currency_table'] = array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+        array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
     $s = $base; $s['currency_value'] = '0';
-    $c['r_order_without_rate'] = array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
+    $c['r_order_without_rate'] =array($s, array('opencart' => array('pending', array(H_P_VIC), 'checkout', 'error_payment_verification', true,
         array('log' => 'does not match the order (differing: amount)')), 'cscart' => null));
     // The payment is not successful (yet): on the success URL the order is not changed and the buyer gets the
     // neutral "being processed" message (h_unconfirmed_success_cases()), the callback completes or fails the
@@ -1253,6 +1266,14 @@ function h_pay_cases()
         $c['p_order_without_rate_' . $kind . '_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
             'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
     }
+    // No payment starts either when MDL is not in the shop's currency table (the order has a rate of 19.5), or when
+    // the order is in another currency than MDL (EUR at rate 1).
+    $s = $base; $s['create'] = 'ok'; $s['order_total'] = '10.0000'; $s['currency_value'] = '19.50000000'; $s['no_mdl_in_table'] = true;
+    $c['p_no_mdl_in_currency_table_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
+        'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
+    $s = $base; $s['create'] = 'ok'; $s['order_total'] = '10.0000'; $s['currency_value'] = '1.00000000'; $s['order_currency'] = 'EUR';
+    $c['p_order_in_other_currency_no_payment'] = array($s, array('opencart' => array('pending', 0, array('shown' => 'error_currency_not_supported',
+        'recorded' => false, 'no_changes' => true, 'log' => 'no usable MDL amount')), 'cscart' => null));
     // Without the secret key no payment starts, and the buyer gets a text of the module (CS-Cart: not
     // configured; OpenCart: its API client is not set up without the key).
     $s = $base; $s['create'] = 'ok'; $s['secret'] = '';
