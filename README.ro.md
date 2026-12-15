@@ -42,7 +42,7 @@ Acest plugin integrează MIA POS ca metodă de plată în magazinul dvs. OpenCar
 1. În **Extensii > Instalator**, încărcați noul **mia-pay-gateway.ocmod.zip**. El înlocuiește fișierele modulului și păstrează setările.
 2. Nu dezinstalați și nu reinstalați metoda de plată în **Extensii > Extensii**: dezinstalarea îi șterge setările, iar comenzile care așteaptă o plată MIA POS nu pot fi finalizate până nu le introduceți din nou.
 3. Comenzile achitate prin MIA POS înainte de actualizare au plata în istoricul comenzii, iar modulul o citește în continuare de acolo.
-4. O plată începută pe versiunea 1.0.2 într-un magazin a cărui monedă implicită nu este MDL nu se potrivește ca sumă după actualizarea la 1.0.3, iar comanda nu este marcată ca achitată; comanda primește o notă pentru personal. Verificați manual astfel de comenzi și, la nevoie, cereți cumpărătorului să plătească din nou. Este mai bine să actualizați când nu există plăți MIA POS începute, dar neachitate.
+4. O plată începută pe versiunea 1.0.2 într-un magazin a cărui monedă implicită nu este MDL nu se potrivește ca sumă după actualizarea la 1.0.3, iar comanda nu este marcată ca achitată; comanda primește o notă pentru personal. Verificați manual astfel de comenzi. Dacă plata cumpărătorului a fost primită, decideți manual dacă o atribuiți comenzii sau o returnați cumpărătorului; cereți cumpărătorului să plătească din nou doar dacă plata nu a fost primită. Este mai bine să actualizați când nu există plăți MIA POS începute, dar neachitate.
 5. Când moneda implicită este MDL, suma nu se schimbă dacă moneda MDL are două zecimale în magazin (suma se rotunjește după numărul de zecimale al monedei MDL din magazin).
 
 ## Configurare
