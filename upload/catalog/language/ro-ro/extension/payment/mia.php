@@ -10,6 +10,8 @@ $_['error_invalid_response'] = 'Răspuns invalid de la MIA POS.';
 $_['text_order_description'] = 'Plata pentru comanda #%s';
 $_['text_payment_initiated'] = 'Plata a fost inițiată. ID-ul plății: %s';
 $_['text_payment_failed'] = 'Încercarea de plată a eșuat: %s';
+$_['error_payment_start'] = 'Plata nu a putut fi inițiată. Vă rugăm să încercați din nou sau să alegeți altă metodă de plată.';
+$_['error_order_busy'] = 'Comanda este actualizată chiar acum. Vă rugăm să încercați din nou peste un minut.';
 
 $_['error_invalid_session'] = 'Sesiune invalidă. Comanda nu se potrivește cu sesiunea dvs. Încercați din nou.';
 $_['error_no_order'] = 'Comanda nu a fost găsită. Verificați detaliile comenzii și încercați din nou.';

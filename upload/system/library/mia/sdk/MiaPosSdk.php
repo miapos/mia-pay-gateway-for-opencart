@@ -70,9 +70,14 @@ class MiaPosSdk
             throw new Exception('Failed to parse the public key.');
         }
 
-        $decodedSignature = base64_decode($signature);
-        if ($decodedSignature === false) {
-            throw new Exception('Failed to decode the signature.');
+        // A signature that is not valid base64 is a signature that does not match, not an error:
+        // the caller answers it like any other invalid signature.
+        $decodedSignature = base64_decode($signature, true);
+        if ($decodedSignature === false || $decodedSignature === '') {
+            if (PHP_VERSION_ID < 80000) {
+                openssl_free_key($publicKeyResource);
+            }
+            return false;
         }
 
         $verified = openssl_verify(
