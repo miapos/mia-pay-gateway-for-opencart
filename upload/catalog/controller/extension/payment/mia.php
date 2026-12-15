@@ -111,8 +111,10 @@ class ControllerExtensionPaymentMia extends Controller
                 throw $this->buyerError('error_configuration');
             }
 
-            // Ensure the currency is MDL
-            if ($order_info['currency_code'] !== 'MDL') {
+            // The order must be in MDL with a usable exchange rate: the amount is sent in MDL
+            $amount = $this->orderAmountMdl($order_info);
+            if ($amount === null) {
+                $this->logError("Payment for order ID $order_id not started: the order has no usable MDL amount (currency code or exchange rate)");
                 throw $this->buyerError('error_currency_not_supported');
             }
 
@@ -134,7 +136,7 @@ class ControllerExtensionPaymentMia extends Controller
             $payment_data = [
                 'terminalId' => $this->config->get('payment_mia_terminal_id'),
                 'orderId' => (string)$order_id,
-                'amount' => (float)number_format($order_info['total'], 2, '.', ''),
+                'amount' => (float)$amount,
                 'currency' => 'MDL',
                 'language' => $this->config->get('payment_mia_language'),
                 'payDescription' => sprintf($this->language->get('text_order_description'), $order_id),
@@ -1013,8 +1015,27 @@ class ControllerExtensionPaymentMia extends Controller
     }
 
     /**
+     * The amount to pay for the order in MDL with two decimals (the total is kept in the shop's default currency,
+     * so it is converted with the rate saved in the order), or null when the order is not in MDL, has no usable rate
+     * or MDL is not in the store's currency list.
+     * The payment request and the check of the payment both take the amount from here.
+     */
+    private function orderAmountMdl($orderInfo)
+    {
+        if (!isset($orderInfo['currency_code'], $orderInfo['currency_value'], $orderInfo['total'])
+            || $orderInfo['currency_code'] !== 'MDL'
+            || !$this->currency->has('MDL')
+            || !is_numeric($orderInfo['currency_value'])
+            || (float)$orderInfo['currency_value'] <= 0
+            || !is_numeric($orderInfo['total'])) {
+            return null;
+        }
+        return number_format((float)$this->currency->format($orderInfo['total'], 'MDL', (float)$orderInfo['currency_value'], false), 2, '.', '');
+    }
+
+    /**
      * The MIA POS API answer shows a successful payment of this shop's terminal for the order, to the cent
-     * of its total, in MDL (the only currency the payment is created in).
+     * of its amount in MDL (the only currency the payment is created in).
      */
     private function paymentMatchesOrder($payment, $payId, $orderInfo)
     {
@@ -1022,8 +1043,15 @@ class ControllerExtensionPaymentMia extends Controller
             && isset($payment['amount'], $payment['currency'])
             && $payment['status'] === $this->p_success
             && is_numeric($payment['amount'])
-            && number_format((float)$payment['amount'], 2, '.', '') === number_format((float)$orderInfo['total'], 2, '.', '')
+            && $this->amountMatchesOrder($payment['amount'], $orderInfo)
             && strtoupper((string)$payment['currency']) === 'MDL';
+    }
+
+    /** The paid amount equals the order's amount in MDL to the cent; an order without one matches nothing. */
+    private function amountMatchesOrder($amount, $orderInfo)
+    {
+        $expected = $this->orderAmountMdl($orderInfo);
+        return $expected !== null && number_format((float)$amount, 2, '.', '') === $expected;
     }
 
     /**
@@ -1045,8 +1073,7 @@ class ControllerExtensionPaymentMia extends Controller
         if (!isset($payment['terminalId']) || (string)$payment['terminalId'] !== (string)$this->config->get('payment_mia_terminal_id')) {
             $differ[] = 'terminalId';
         }
-        if (!isset($payment['amount']) || !is_numeric($payment['amount'])
-            || number_format((float)$payment['amount'], 2, '.', '') !== number_format((float)$orderInfo['total'], 2, '.', '')) {
+        if (!isset($payment['amount']) || !is_numeric($payment['amount']) || !$this->amountMatchesOrder($payment['amount'], $orderInfo)) {
             $differ[] = 'amount';
         }
         if (!isset($payment['currency']) || strtoupper((string)$payment['currency']) !== 'MDL') {
